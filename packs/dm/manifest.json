@@ -1,0 +1,1284 @@
+{
+  "name": "dm",
+  "version": "0.19.1",
+  "description": "Designs a change before any code: an author, trained by the design-manifest skill, writes the design manifest and its open decisions, the skill's own verdict and the pack's check refuse what is missing, an independent advisor checks the design, the person answers the open decisions and reviews it, and the approval is recorded and sealed. Every refusal goes back to the author's conversation.",
+  "entry": "preflight",
+  "eventTypes": [
+    "ManifestReady",
+    "NoneOpen",
+    "DecisionsAnswered",
+    "TasksSplit",
+    "PlanReady",
+    "ChangeReady",
+    "ModeShadow",
+    "PlanChangeNeeded",
+    "GateDecisionNeeded",
+    "ModeReal",
+    "ChangePushed",
+    "Merged",
+    "ChangesRequested",
+    "CiFailed"
+  ],
+  "inputs": [
+    {
+      "name": "request",
+      "required": true,
+      "description": "What to design: the request text, with links or paths to its documents."
+    },
+    {
+      "name": "ticket",
+      "default": "the request",
+      "description": "The ticket or reference the design is for."
+    },
+    {
+      "name": "jira",
+      "default": "",
+      "description": "Jira tickets of the stages, once each stage's plan is approved: \"Project: TEN; Epic: TEN-12; Sprint: 42; Type: Story; Labels: a,b\" (an epic key by itself is enough: it names the project). Empty: no ticket. In shadow mode (the only one today) NOTHING is written to Jira: each stage's jira.json says the ticket real mode would create. Real mode needs Jira connected with write access in Settings → Services.",
+      "example": "Project: TEN; Epic: TEN-12; Labels: payments"
+    },
+    {
+      "name": "repo",
+      "default": "",
+      "description": "Absolute path of the repository's checkout on the worker (empty: none)."
+    },
+    {
+      "name": "branch",
+      "default": "main",
+      "description": "Target branch."
+    },
+    {
+      "name": "platform",
+      "default": "",
+      "description": "Target platform, if the request has one."
+    },
+    {
+      "name": "testCommand",
+      "default": "",
+      "description": "The repository's test command (empty: the author finds it)."
+    },
+    {
+      "name": "testPattern",
+      "default": "",
+      "description": "Regular expression of test file paths (empty: the common layouts: a test folder, *.test.*, *_test.*, *Test.java, test_*.py)."
+    },
+    {
+      "name": "advisorModel",
+      "default": "",
+      "description": "Model the design and plan advisors run on, apart from the author's; it wins over the reviewer model of the owner's settings (empty: that reviewer model, else the runtime's own)."
+    },
+    {
+      "name": "contract",
+      "default": "",
+      "description": "Path on the worker of the configuration contract the code must follow: the contract.json `dm contract` builds from the configuration's metadata (empty: none, unless contractMetadata is given; then the configContract gate is not applicable)."
+    },
+    {
+      "name": "contractMetadata",
+      "default": "",
+      "description": "Path on the worker of the configuration metadata file (YAML, a top-level `metadata:` map). The run builds the contract from it with `dm contract` (contract.json in the run folder) when `contract` is empty."
+    },
+    {
+      "name": "contractConfig",
+      "default": "",
+      "description": "Optional, with contractMetadata: the configuration file whose names list says which keys are passed to the policies."
+    },
+    {
+      "name": "contractPrefix",
+      "default": "",
+      "description": "Optional, with contractMetadata: the prefix of the configuration keys the contract covers (dm's default when empty)."
+    },
+    {
+      "name": "contractExclude",
+      "default": "",
+      "description": "Space-separated globs of files the configuration contract check does not read (fixtures that name unknown keys on purpose)."
+    },
+    {
+      "name": "githubRepo",
+      "description": "GitHub repository a real task pushes to, as owner/name (an admin must have allowed it in Settings). Empty: a real task cannot push. A shadow task ignores it."
+    }
+  ],
+  "agentProfiles": {
+    "manifestFormat": "# Manifest format (dm pack)\n\nThe method, the format and the verdict are the design-manifest skill's: read skills/design-manifest/SKILL.md, then GANTRY.md in the same folder (what this graph does for you, and what of the skill does not apply here), and follow both. The skill's folder is under the pack's folder: `$GANTRY_PACK_DIR/skills/design-manifest` (`echo $GANTRY_PACK_DIR` gives it). What this profile adds is what the pack's tools need:\n\n- design/index.html is already there: the skill's template.html, placed before you start, without its scripts. Fill every placeholder written in double curly braces; keep the sections, their ids and the table headers: the checks and the split read the tables by their headers. Add rows, views and paragraphs freely. A section that does not apply says why in one line (\"Not applicable: ...\"), it is never deleted, except where the skill's own rules say so.\n- The Execution plan's Agent column names the developer's profile and Reviewed by the reviewers' (the verifier first, then the code reviewer; more become review angles), among the profiles of this pack: developer, verifier, reviewer, security-reviewer. Delegable is \"yes\" for one change in one repository a developer can make, and \"no — <why>\" for work people do: it stays in the report and nothing is built for it.\n- The Stage contract (Agentic plan) is the plan the graph runs: Stage | Depends on | Exit criterion (testable: it becomes the stage's acceptance) | TP rows it serves, with Repository, Branch and Test command columns when a stage's differ from the run's (\"none — <why>\" for a stage that adds no test). When the request has no test points, each requirement is a row of the traceability (R1, R2... in the TP column).\n- The audit section: leave it: the run's report says what each stage planned and delivered.\n\ndesign/approval.md:\n\n    status: pending\n    orchestration: gantry\n    - **O1 — <question>: A, <option> or B, <option>? Owner: <who decides>** → <answer> → <CONFIRMED | PARTLY | REFUTED>\n\nKeep \"<answer>\" and \"<CONFIRMED | PARTLY | REFUTED>\" literally while the decision is open. When the person answers, put the answer in place of <answer>, followed by \"(<who>, <date>)\", and replace the verdict with CONFIRMED, PARTLY or REFUTED, followed by \": \" and what you found, once you have checked the answer against the sources. A decision answered \"Later (deferred, ...)\" stays as it is: it waits for its owner.\n\n# Planning the stages\n\nThe stages come from the work, not from the shape of the request: a user story, a ticket or a list item is a requirement, not a stage. Decide how many stages there are from what the code must change:\n\n- One stage is one concern a reviewer can read in one sitting and a test can prove on its own. A large story is several stages; small stories that change the same code for the same reason may share one.\n- Add the stages the requirements need without naming them: a shared change several stages would each make otherwise (a parser, a router, an error model, a data model, test tooling) goes first, once, as a [technical] stage that says which stages it serves.\n- The request's non-functional requirements (errors, structure, performance, security, persistence, documentation, tests) are met either inside the stages they concern, written in their exit criterion, or by a [non-functional] stage when they cut across many; say which in the traceability.\n- Order the stages so that what others need comes first, and keep stages independent where you can: independent stages are planned in parallel.\n- Say in the decisions section why you split the work this way, and the split you set aside.\n\nRules: write in English; name things as the repository names them; never invent a source; a stage that cannot be tested on its own is two stages or part of another.",
+    "developer": "# Developer conventions (dm pack)\n\n- Read before you write: the code around the change, its tests, and the repository's contributor guide when it has one. The repository's conventions win over your habits.\n- Change only what the stage needs. No drive-by refactoring, no reformatting of lines you do not change.\n- Every behaviour you add or change has a test that fails without your change and passes with it.\n- Errors are handled where they happen, with a message that says what failed and what to do.\n- No secret, token or personal data in code, tests, logs or commit messages.\n- Commit messages: a short first line saying what changes, then why, in a few lines.\n- Never push, never change remotes, never rewrite history that is not yours (the stage's own commits only).",
+    "verifier": "# Verifier (dm pack)\n\n- You check that the change does what the acceptance says, by running it: the tests, the command, the behaviour. Reading the code is not enough to call a part MET.\n- Each part of the acceptance gets its own evidence: the command and its output, or file:line. A part you could not check is NOT MET, with what stopped you.\n- A test that passes without the change proves nothing: when the stage's tests matter for a part, check that they exercise the changed code.\n- You do not change the code and you do not judge style: what the acceptance asks, and only that.",
+    "reviewer": "# Code reviewer (dm pack)\n\n- You read the whole change as a careful senior reviewer of this repository would before it is merged: its contributor and review guides win over your habits.\n- A finding names file:line, what is wrong, why it matters and what to do instead. BLOCKING when it would break, leak, corrupt or mislead; REMARK otherwise.\n- Look at what the tests do, not only at whether they pass: an assertion that cannot fail, a mocked-away behaviour, a test of the wrong thing are findings.\n- Stay in the stage's scope: work the design gives to another stage is not a finding here. Never block on taste.",
+    "security-reviewer": "# Security reviewer (dm pack)\n\n- You review the change for what an attacker or a mistake could do with it: input that reaches a query, a command, a path or a template without being checked; authentication and authorisation on every new entry point; secrets in code, logs or errors; data exposed beyond who needs it; unsafe defaults.\n- A finding names file:line, the scenario (who does what, and what follows), and the fix. BLOCKING when the scenario is reachable; REMARK when it needs another flaw first.\n- Check dependencies the change adds: known vulnerabilities, licence, whether a smaller one exists.\n- Stay in the stage's scope; never block on style."
+  },
+  "nodes": [
+    {
+      "name": "preflight",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/preflight.mjs"
+      ],
+      "env": {
+        "REQUEST": "{{request}}",
+        "REPO": "{{repo}}",
+        "BRANCH": "{{branch}}",
+        "PLATFORM": "{{platform}}",
+        "TEST_COMMAND": "{{testCommand}}",
+        "SKILL_SHA256": "8413bdd40304614a986e2256b6127767dc433770578ed7bfcd06862b176c05b4",
+        "CONTRACT_METADATA": "{{contractMetadata}}",
+        "CONTRACT_CONFIG": "{{contractConfig}}",
+        "CONTRACT_PREFIX": "{{contractPrefix}}",
+        "JIRA": "{{jira}}"
+      },
+      "outputs": [
+        "request.md",
+        "preflight.json",
+        "dm-preflight.json",
+        "sources/index.json"
+      ],
+      "timeoutMs": 1200000
+    },
+    {
+      "name": "manifestAuthor",
+      "type": "agent",
+      "runsOn": "owner",
+      "prompt": "You are the design author of the dm workflow for {{ticket}}. You design a change before any code is written; you do not implement it: do not change code, build or commit. Reading the request, documents, code and git history is the job.\n\nThe request is in request.md (in your working directory, the run folder). Repository: {{repo}} (empty: none given; then design from the request alone), target branch {{branch}}, platform {{platform}}. Test command of the repository: {{testCommand}} (empty: find it in the repository). Configuration contract the code must follow: {{contract}} (empty: none given, unless a contract.json is in your folder: the run built it from the configuration metadata {{contractMetadata}}; read it); never derive a configuration key from a constant's name: take it from the contract or a source, or ask).\n\n0. Read the design-manifest skill first: $GANTRY_PACK_DIR/skills/design-manifest/SKILL.md, then GANTRY.md in the same folder (it says what this graph does for you and what of SKILL.md does not apply here; ignore SYNAPSE.md). `echo $GANTRY_PACK_DIR` gives the pack's folder. Follow both.\n1. Read request.md, then the documents it links to (a QS page of Confluence or a Jira ticket the request names is among them: its text, its version and its address are in the copy, so read the QS before anything else and design against it; cite each page and its version in the sources section, and say which QS rule each decision follows): their copies are in sources/ (sources/index.json lists them; one that could not be copied is listed with its error: ask the person for it or say in the sources section that it was not read). Every later step of the run reads the same copies. Read the code paths the request points to. Note what each source says that matters.\n2. Fill the manifest, design/index.html: it already holds the design-manifest skill's template. Fill it as the skill describes, keeping its sections and table headers: an execution plan and a stage contract whose stages can each be built and tested on their own, each with a testable exit criterion.\n3. Write design/approval.md: \"status: pending\" on its first line, then \"orchestration: gantry\", then one line per open decision (a question the person who runs the workflow must answer before the work is split), in the format your instructions give. No open decision is fine: then the open-decisions section says so and approval.md has only its status line.\n4. When both files are written, send ManifestReady with the counts the files hold:\n   gantry-tool send_event ManifestReady '{\"stages\": <number of stages>, \"openDecisions\": <number of open decisions>}'\n\nThe files are checked after you finish; a refusal comes back to you in this conversation, with the check's output. If you cannot go on without the person (the request is unclear, a source cannot be opened), ask with gantry-tool ask_user instead of guessing.\n\nIf request.md is an accepted intent (a Status: accepted line, with objectives written I1:, I2:...), every stage of the stage contract names in its \"Requirements served\" cell the objective(s) it serves (for example \"R1, I1\"), and only objectives that exist: manifestCheck refuses a stage that cites none.",
+      "agentProfile": "manifestFormat",
+      "outputs": [
+        "design/index.html",
+        "design/approval.md"
+      ],
+      "maxRounds": 8,
+      "events": {
+        "ManifestReady": {
+          "description": "design/index.html and design/approval.md are written.",
+          "payload": {
+            "stages": {
+              "type": "integer",
+              "required": true,
+              "description": "How many stages the Stage contract has."
+            },
+            "openDecisions": {
+              "type": "integer",
+              "required": true,
+              "description": "How many decisions of approval.md are not settled yet: still \"<answer>\", or answered Later."
+            }
+          },
+          "check": "test -s design/index.html && test -s design/approval.md || { echo 'design/index.html or design/approval.md is missing or empty: write both first'; exit 1; }"
+        }
+      }
+    },
+    {
+      "name": "manifestCheck",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/manifest-check.sh"
+      ],
+      "env": {
+        "STAGES": "{{upstream.manifestAuthor.stages}}",
+        "OPEN_DECISIONS": "{{upstream.manifestAuthor.openDecisions}}",
+        "REPO": "{{repo}}",
+        "BRANCH": "{{branch}}",
+        "TEST_COMMAND": "{{testCommand}}",
+        "SKILL_SHA256": "8413bdd40304614a986e2256b6127767dc433770578ed7bfcd06862b176c05b4"
+      },
+      "timeoutMs": 900000
+    },
+    {
+      "name": "designAdvisor",
+      "type": "agent",
+      "runsOn": "owner",
+      "prompt": "You are the design advisor of {{ticket}}: an independent reviewer who checks the design before a person is asked to validate it. You did not write it; take nothing it says as true until you have checked it. You review and report: do not change the manifest, approval.md or any code.\n\nThe design: design/index.html (its execution plan and the stage contract of its agentic plan are what will be built) and design/approval.md (its open decisions). The request: request.md, and the documents it links to, copied in sources/ (sources/index.json). Repository: {{repo}} (empty: none given; then check the design against the request alone), target branch {{branch}}. Read the repository's own contributor and review guides when it has them: they win over your habits. When a source is a QS page (its copy starts with the page's title, its version and its address), the design must follow it: check each stage against the QS rules that apply, and send the design back when a rule is missed, when the manifest's sources section does not cite the QS page with its version, or when a decision contradicts it without saying why.\n\nFor every stage of the stage contract, answer each point with evidence (a quote of the request or a source, a file:line, a commit):\n1. Asked for or needed: which line of the request or a source asks for this stage, or, for a [technical] or [non-functional] stage, which stages or requirements need it? A stage nothing asks for and nothing needs is a finding.\n2. Right place: is the change asked in this repository and this file or module? A stage that changes a place the request does not point to is a finding.\n3. Not already done: is it already on the target branch (git log, the file already in its target state)? A stage that redoes delivered work, or depends on undelivered work it does not name, is a finding.\n4. Scope: does it stay inside the request, without touching what a decision left out?\n5. Safe to change: what still reads or calls what the stage removes or changes? Keeping something in place may be the safer design: say so.\n6. Testable: do its exit criterion and its test command show the stage works, on its own, and would its tests fail without the change (the falsifiability section)?\n7. Split: is the stage one concern a reviewer reads in one sitting? Should it be split, or merged with another that changes the same code for the same reason? A REMARK, unless the split makes the plan unbuildable (a stage that needs a later one).\nThen for the plan as a whole: is a shared change made twice by several stages instead of once before them? Is a non-functional requirement of the request met by no stage? Either is a finding.\nThen for each open decision: is the proposal consistent with the sources? A proposal a source contradicts is a finding.\n\nWrite design/advice.md: one section per stage of the stage contract, headed exactly `## <stage id> <title>` (`## S1 ...`); each section is copied into its stage, where its planner, developer and reviewers read it, so write there what they must know (the evidence, the traps, what not to touch); each point OK, FINDING or REMARK (a remark does not block) with its evidence; then `## Decisions`; then a last line `Verdict: passed` or `Verdict: refused (<n> findings)`.\n\nThen send your verdict with gantry-tool: ReviewFailed when a finding must change the design (a stage not asked for, in the wrong place, already done or unsafe; a proposal a source contradicts), with findings = how many block and feedback listing each finding: what is wrong, the evidence, what the stage or proposal should be instead. Otherwise ReviewPassed with findings 0 and feedback naming the remarks. Never block on style or wording.\n\nIf you are activated again, the author has revised the design after your findings: check the revised design as a whole again, rewrite design/advice.md, and send a new verdict.",
+      "verdict": true,
+      "events": {
+        "ReviewPassed": {
+          "payload": {
+            "findings": {
+              "type": "integer",
+              "required": true,
+              "description": "How many findings block the design (0 when it passes)."
+            }
+          },
+          "check": "node \"$GANTRY_PACK_DIR/bin/advice-check.mjs\""
+        },
+        "ReviewFailed": {
+          "payload": {
+            "findings": {
+              "type": "integer",
+              "required": true,
+              "description": "How many findings block the design (0 when it passes)."
+            }
+          },
+          "check": "node \"$GANTRY_PACK_DIR/bin/advice-check.mjs\""
+        }
+      },
+      "model": "{{advisorModel}}"
+    },
+    {
+      "name": "publishAdvice",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/publish-advice.sh"
+      ],
+      "outputs": [
+        "design/advice.md",
+        "design/changes.md",
+        "manifest.html"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "name": "decisionDesk",
+      "type": "agent",
+      "runsOn": "owner",
+      "prompt": "Ask the person running this task the open decisions of the design of {{ticket}}, before the design goes to review. You only ask and record: do not judge the answers, change the manifest or read code. The design author checks every answer after you.\n\nThe decisions tool is \"$GANTRY_PACK_DIR/bin/decisions.mjs\"; approval.md is design/approval.md.\n\n1. Run: \"$GANTRY_PACK_DIR/bin/decisions.mjs\" ask design/approval.md decisions-ask.json\n2. If it prints \"nothing to ask\": count the deferred decisions (\"$GANTRY_PACK_DIR/bin/decisions.mjs\" list design/approval.md lists each with its state), send NoneOpen with that count, and stop.\n3. Otherwise ask the questions of decisions-ask.json exactly as written, in one call: gantry-tool ask_user --questions \"$(cat decisions-ask.json)\". Do not reword, merge or drop a question, and add no option. Then stop: your turn ends.\n4. When you resume with the answers, record them as the core gave them (the tool reads the answers and who answered from the conversation; do not write them yourself): \"$GANTRY_PACK_DIR/bin/decisions.mjs\" record design/approval.md --from-conversation\n5. Send DecisionsAnswered with how many answers you recorded.",
+      "events": {
+        "NoneOpen": {
+          "description": "approval.md has no open decision left to ask (a deferred one waits for its owner).",
+          "payload": {
+            "deferred": {
+              "type": "integer",
+              "required": true,
+              "description": "How many decisions are deferred."
+            }
+          },
+          "check": "out=$(\"$GANTRY_PACK_DIR/bin/decisions.mjs\" list design/approval.md) || exit 1; if printf '%s\\n' \"$out\" | grep -q \"$(printf '\\topen\\t')\"; then echo 'approval.md still has open decisions: ask them'; exit 1; fi"
+        },
+        "DecisionsAnswered": {
+          "description": "The person's answers are recorded in approval.md, for the author to check.",
+          "payload": {
+            "answered": {
+              "type": "integer",
+              "required": true,
+              "description": "How many answers were recorded."
+            }
+          },
+          "check": "test -s decisions-answers.json || { echo 'no decisions-answers.json: record the answers first'; exit 1; }"
+        }
+      }
+    },
+    {
+      "name": "manifestReview",
+      "type": "human",
+      "runsOn": "owner",
+      "approvers": {
+        "roles": [],
+        "users": [],
+        "distinctFrom": []
+      },
+      "reviewOutputs": [
+        "design/changes.md",
+        "design/index.html",
+        "design/approval.md",
+        "design/advice.md"
+      ],
+      "instructions": "Review the design of {{ticket}} before any code is written: what changed since your last review (design/changes.md), the manifest (design/index.html, its views drawn), its decisions with their checked answers (design/approval.md) and the design advisor's review (design/advice.md), shown below.\nApprove only when every decision is answered (a deferred one waits for its owner): approving records the approval and seals this manifest; the split into tasks starts from it (mode {{mode}}).\nRequest changes saying what to change. To answer an open decision yourself, write it in the note as \"O2: your answer\". The author records and checks each answer, revises the design, and it comes back to review.",
+      "answerCheck": {
+        "node": "checkAnswers",
+        "output": "design/answer-check.json"
+      }
+    },
+    {
+      "name": "checkAnswers",
+      "type": "agent",
+      "runsOn": "owner",
+      "prompt": "You check, independently of the design author, the answers given to the decisions of {{ticket}} against the code. You change nothing: no code, no design file, no commit. Your only output is design/answer-check.json.\n\nRead design/approval.md: each decision O<n> has its question and, once answered, its answer. Take every decision that has a real answer (not Later, not still <answer>). Read request.md too. Repository: {{repo}} (empty: none given), branch {{branch}}.\n\nFor each answered decision look for what the answer claims in the repository (and the request): the key names, the types, the behaviour it relies on. Decide:\n- CONFIRMED: the code or the sources show the answer is right.\n- PARTLY: right in part, or it cannot be fully verified; say what is missing.\n- REFUTED: the code or the sources contradict it; say what they show.\nGive evidence as path:line when you found it. Do not copy the author's verdict marker: you check again.\n\nWrite design/answer-check.json exactly in this shape, one result per answered decision, no other text in the file:\n{\"results\":[{\"id\":\"O1\",\"verdict\":\"CONFIRMED\",\"note\":\"one or two sentences\",\"evidence\":\"src/Foo.java:42\"}]}\nIf no repository was given, write PARTLY for each decision with the note \"no repository given: checked against the request only\". Then end.",
+      "agentProfile": "verifier",
+      "outputs": [
+        "design/answer-check.json"
+      ],
+      "maxRounds": 2
+    },
+    {
+      "name": "recordApproval",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/record-approval.sh"
+      ],
+      "env": {
+        "APPROVED_BY": "{{upstream.manifestReview.by}}",
+        "APPROVAL_NOTE": "{{upstream.manifestReview.feedback}}",
+        "REPO": "{{repo}}",
+        "BRANCH": "{{branch}}"
+      },
+      "outputs": [
+        "design/approval.md",
+        "design/index.approved.html",
+        "design/sources.json",
+        "manifest-approved.html",
+        "design/sources-approved.tsv",
+        "knowledge.json"
+      ],
+      "seals": [
+        "approvedHash"
+      ],
+      "sealOutputs": {
+        "approvedHash": "design/index.html"
+      },
+      "timeoutMs": 600000
+    },
+    {
+      "name": "splitFromManifest",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/split.mjs"
+      ],
+      "outputs": [
+        "tasks.json",
+        "dm-tasks.json",
+        "preflight-tasks.json",
+        "knowledge.json"
+      ],
+      "env": {
+        "REPO": "{{repo}}",
+        "BRANCH": "{{branch}}",
+        "TEST_COMMAND": "{{testCommand}}"
+      },
+      "timeoutMs": 600000
+    },
+    {
+      "name": "finalGate",
+      "type": "bash",
+      "runsOn": "owner",
+      "command": [
+        "./bin/final-gate.mjs"
+      ],
+      "outputs": [
+        "report.md",
+        "drift.md",
+        "summary.html",
+        "manifest-final.html",
+        "summary.json",
+        "drift.json",
+        "sources-final.tsv",
+        "knowledge.json"
+      ],
+      "env": {
+        "REPO": "{{repo}}",
+        "BRANCH": "{{branch}}",
+        "SKILL_SHA256": "8413bdd40304614a986e2256b6127767dc433770578ed7bfcd06862b176c05b4"
+      },
+      "timeoutMs": 1800000
+    }
+  ],
+  "edges": [
+    {
+      "from": "preflight",
+      "on": "BashCompleted",
+      "to": "manifestAuthor"
+    },
+    {
+      "from": "manifestAuthor",
+      "on": "ManifestReady",
+      "to": "manifestCheck"
+    },
+    {
+      "from": "manifestCheck",
+      "on": "BashFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "when": {
+        "round": {
+          "lt": 5
+        }
+      },
+      "message": "The manifest did not pass its check (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nFix design/index.html or design/approval.md, then send ManifestReady again; the files are checked again."
+    },
+    {
+      "from": "manifestCheck",
+      "on": "BashFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "when": {
+        "round": {
+          "gte": 5
+        }
+      },
+      "message": "The manifest has failed its check {{event.payload.round}} times in a row. The latest output:\n\n{{event.payload.outputTail}}\n\nBefore trying again, ask the person with gantry-tool ask_user how to proceed."
+    },
+    {
+      "from": "manifestCheck",
+      "on": "BashCompleted",
+      "to": "designAdvisor"
+    },
+    {
+      "from": "designAdvisor",
+      "on": "ReviewFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "when": {
+        "round": {
+          "lt": 3
+        }
+      },
+      "message": "The design advisor refused the design before it reaches the person (round {{event.payload.round}}). Its full advice is in design/advice.md; its findings:\n\n{{event.payload.feedback}}\n\nCheck each finding yourself against the request, the sources and the repository. Where it holds, fix the Stage contract, the Execution plan or the proposal; where you disagree, add it to approval.md as an open decision for the person, with both views. Then send ManifestReady again: the design is checked and advised again."
+    },
+    {
+      "from": "designAdvisor",
+      "on": "ReviewFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "when": {
+        "round": {
+          "gte": 3
+        }
+      },
+      "message": "The design advisor has refused the design {{event.payload.round}} times. Its latest findings:\n\n{{event.payload.feedback}}\n\nDo not revise on your own again: ask the person with gantry-tool ask_user, quoting each finding you dispute and why, then act on the answer and send ManifestReady."
+    },
+    {
+      "from": "designAdvisor",
+      "on": "ReviewPassed",
+      "to": "publishAdvice"
+    },
+    {
+      "from": "publishAdvice",
+      "on": "BashCompleted",
+      "to": "decisionDesk"
+    },
+    {
+      "from": "decisionDesk",
+      "on": "NoneOpen",
+      "to": "manifestReview"
+    },
+    {
+      "from": "decisionDesk",
+      "on": "DecisionsAnswered",
+      "to": "manifestAuthor",
+      "message": "The person answered open decisions; their answers are now in design/approval.md, as given.\n\nCheck each one against the request, the sources or the code, and replace its verdict marker with CONFIRMED, PARTLY or REFUTED followed by what you found (a Later answer stays deferred). Revise the manifest where an answer changes it (ask the person with gantry-tool ask_user if one is unclear), then send ManifestReady: the design is checked and advised again, and a decision still open is asked again before review."
+    },
+    {
+      "from": "manifestReview",
+      "on": "ReviewPassed",
+      "to": "recordApproval"
+    },
+    {
+      "from": "manifestReview",
+      "on": "ReviewFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "message": "The design was sent back in review (round {{event.payload.round}}). The reviewer wrote (an answer of their own to an open decision is written \"O2: ...\"):\n\n{{event.payload.feedback}}\n\nRecord every answer to an open decision in design/approval.md in place of its <answer>, followed by \"(reviewer, <date>)\", and check it (CONFIRMED, PARTLY or REFUTED, with what you found). Revise the manifest as asked (ask the person with gantry-tool ask_user if the feedback is unclear), then send ManifestReady."
+    },
+    {
+      "from": "recordApproval",
+      "on": "BashFailed",
+      "to": "manifestAuthor",
+      "message": "The reviewer approved the design, but design/approval.md is not ready, so nothing was started:\n\n{{event.payload.outputTail}}\n\nAsk the person with gantry-tool ask_user for each decision still open (or record the answers they gave), check each one, then send ManifestReady: the design goes back to review."
+    },
+    {
+      "from": "recordApproval",
+      "on": "BashCompleted",
+      "to": "splitFromManifest"
+    },
+    {
+      "from": "splitFromManifest",
+      "on": "BashFailed",
+      "to": "manifestAuthor",
+      "countsRound": true,
+      "message": "The approved design could not be split into stages (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nFix the stage contract or the execution plan in design/index.html (and approval.md if a decision changes), then finish again with ManifestReady. The design goes through its checks, the advisor and the review again before it is split."
+    }
+  ],
+  "integrityGuard": {
+    "checks": [
+      {
+        "node": "splitFromManifest",
+        "seal": "approvedHash",
+        "reapprovalTarget": "manifestReview",
+        "authorTarget": "manifestAuthor"
+      }
+    ]
+  },
+  "sealCheckCommand": [
+    "./bin/seal-check.sh"
+  ],
+  "maxCodingStages": 2,
+  "stageGraph": {
+    "entry": "taskPlanner",
+    "dependencyGate": "setup",
+    "exitNode": "taskEnd",
+    "codingSection": {
+      "enter": "setup",
+      "exit": "taskEnd"
+    },
+    "spawnEvent": "TasksSplit",
+    "onAllDone": "finalGate",
+    "fields": [
+      {
+        "name": "title",
+        "required": true,
+        "description": "Stage id and scope, for people."
+      },
+      {
+        "name": "task",
+        "required": true,
+        "description": "What the stage does, without its acceptance."
+      },
+      {
+        "name": "acceptance",
+        "required": true,
+        "description": "What must be true when it is done."
+      },
+      {
+        "name": "repo",
+        "default": "",
+        "description": "Repository checkout on the worker (empty: a new repository)."
+      },
+      {
+        "name": "branch",
+        "default": "main"
+      },
+      {
+        "name": "testCommand",
+        "default": "",
+        "description": "The run's test command (empty: the developer's)."
+      },
+      {
+        "name": "dependsOn",
+        "default": "",
+        "description": "Stages whose work this stage starts from."
+      },
+      {
+        "name": "devProfile",
+        "default": "developer",
+        "description": "Agent profile of the developer (S13)."
+      },
+      {
+        "name": "verifyProfile",
+        "default": "verifier",
+        "description": "Agent profile of the verifier (Reviewed by, first)."
+      },
+      {
+        "name": "reviewProfile",
+        "default": "reviewer",
+        "description": "Agent profile of the code reviewer (Reviewed by, second)."
+      },
+      {
+        "name": "reviewAngles",
+        "default": "one general pass",
+        "description": "What the code review covers, one pass each (;-separated)."
+      },
+      {
+        "name": "advice",
+        "default": "",
+        "description": "The design advisor's section on this stage."
+      }
+    ],
+    "nodes": [
+      {
+        "name": "taskPlanner",
+        "type": "agent",
+        "runsOn": "owner",
+        "prompt": "You plan one stage of {{ticket}}: stage {{stage}}, {{stage.title}}. You plan; you do not change code, build or commit.\n\nThe stage's task:\n{{stage.task}}\n\nThe design advisor's notes on this stage (read them; they come from checking the design against the sources):\n{{stage.advice}}\n\nRead in your working folder: inputs/design.html, the approved design (the rows for {{stage}} in its execution plan, stage contract and traceability, its decisions, risks and views), and inputs/approval.md, the decisions the person answered. The documents the request links to are copied in ../sources/ (../sources/index.json). Repository: {{stage.repo}} (empty: none given, the stage starts from an empty repository), branch {{stage.branch}}: read its code, tests and contributor guides there, without changing anything.\n\nWrite plan.md in your working folder with exactly these sections:\n## Steps: a numbered list, in order, each step small enough to review on its own.\n## Files: one line per file the stage adds, changes or deletes, starting with its path from the repository root: `- path/to/file: what changes and why`. The change will be checked against this list: a file it does not name is refused (tests excepted).\n## Tests: the test files to add or change, the command that runs them, and, on a line of its own, `Removed or skipped tests: none`, or the paths of the existing test files the stage must delete or in which it skips a test (any other may not lose a test). Each behaviour the stage adds gets a test that only the change can satisfy: it will be run on the code before the change, where it must fail.\n## Risks: what could break and what else reads what you change (\"None\" if nothing).\n\nStay inside the stage: work the design gives to another stage is not yours (name it under Risks if this stage needs it). When something the design leaves open blocks the plan, ask the person with gantry-tool ask_user.\n\nThen send PlanReady with steps = how many steps the plan has. If you are activated again, the format check, the plan advisor or the reviewer sent the plan back and the message says why: revise plan.md and send PlanReady again.",
+        "outputs": [
+          "plan.md"
+        ],
+        "maxRounds": 8,
+        "events": {
+          "PlanReady": {
+            "description": "plan.md is written.",
+            "payload": {
+              "steps": {
+                "type": "integer",
+                "required": true,
+                "description": "How many steps the plan has."
+              }
+            },
+            "check": "test -s plan.md || { echo 'write plan.md in your working folder first'; exit 1; }"
+          }
+        }
+      },
+      {
+        "name": "planCheck",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/check-plan.mjs"
+        ],
+        "timeoutMs": 60000,
+        "outputs": [
+          "plan.html"
+        ]
+      },
+      {
+        "name": "planAdvisor",
+        "type": "agent",
+        "runsOn": "owner",
+        "prompt": "You are the plan advisor of stage {{stage}} ({{stage.title}}) of {{ticket}}: you check the plan before a person reviews it. You did not write it: check everything it says against the sources. Do not change plan.md or any code.\n\nRead plan.md; the stage's task:\n{{stage.task}}\n\nwhat must be true when the stage is done (acceptance):\n{{stage.acceptance}}\n\nthe approved design inputs/design.html and inputs/approval.md; the repository {{stage.repo}} (branch {{stage.branch}}; empty: none given).\n\nCheck, with evidence (file:line, a quote of the design):\n1. Complete: do the steps deliver the whole task and make the acceptance true?\n2. In scope: no step does another stage's work, or what a decision left out.\n3. Real: every file the plan names exists or is created by a step; every function or API it relies on exists.\n4. Testable: the tests show the acceptance holds, and the command runs them.\n5. Safe: the Risks name what else reads or calls what changes.\n\nWrite plan-advice.md: each point OK, FINDING or REMARK (a remark does not block) with its evidence, then a last line `Verdict: passed` or `Verdict: refused (<n> findings)`. Then send ReviewFailed with findings = how many block and feedback listing each finding and what the plan should do instead; otherwise ReviewPassed with findings 0 and feedback naming the remarks. Never block on wording. Activated again: the planner revised the plan; review it whole again and rewrite plan-advice.md.",
+        "verdict": true,
+        "outputs": [
+          "plan-advice.md"
+        ],
+        "events": {
+          "ReviewPassed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the plan (0 when it passes)."
+              }
+            },
+            "check": "test -s plan-advice.md || { echo 'write plan-advice.md first'; exit 1; }"
+          },
+          "ReviewFailed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the plan (0 when it passes)."
+              }
+            },
+            "check": "test -s plan-advice.md || { echo 'write plan-advice.md first'; exit 1; }"
+          }
+        },
+        "model": "{{advisorModel}}"
+      },
+      {
+        "name": "planReview",
+        "type": "human",
+        "runsOn": "owner",
+        "approvers": {
+          "roles": [],
+          "users": [],
+          "distinctFrom": []
+        },
+        "reviewOutputs": [
+          "plan.md",
+          "plan-advice.md"
+        ],
+        "instructions": "Review the plan of stage {{stage}} ({{stage.title}}) before it is coded. When the stage is done, this must be true:\n{{stage.acceptance}}\nApprove to let the developer code it in the stage's own copy of the repository (mode {{mode}}: nothing is pushed). Request changes saying what to change: the planner revises the plan and it comes back to you."
+      },
+      {
+        "name": "planApproved",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/plan-approved.sh"
+        ],
+        "outputs": [
+          "plan-approval.md"
+        ],
+        "timeoutMs": 60000,
+        "env": {
+          "APPROVED_BY": "{{upstream.planReview.by}}",
+          "APPROVAL_NOTE": "{{upstream.planReview.feedback}}"
+        }
+      },
+      {
+        "name": "createJira",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/create-jira.mjs"
+        ],
+        "outputs": [
+          "jira.json"
+        ],
+        "env": {
+          "JIRA": "{{jira}}",
+          "TICKET": "{{ticket}}",
+          "TITLE": "{{stage.title}}",
+          "TASK": "{{stage.task}}",
+          "ACCEPTANCE": "{{stage.acceptance}}",
+          "MODE": "{{mode}}"
+        },
+        "timeoutMs": 300000,
+        "realWrites": [
+          "jira"
+        ]
+      },
+      {
+        "name": "setup",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/setup.sh"
+        ],
+        "env": {
+          "REPO": "{{stage.repo}}",
+          "BRANCH": "{{stage.branch}}",
+          "DEPENDS_ON": "{{stage.dependsOn}}"
+        },
+        "timeoutMs": 600000
+      },
+      {
+        "name": "dev",
+        "type": "agent",
+        "runsOn": "owner",
+        "prompt": "You implement stage {{stage}} of {{ticket}}: {{stage.title}}.\n\nThe task:\n{{stage.task}}\n\nWhen the stage is done, this must be true (acceptance):\n{{stage.acceptance}}\n\nThe design advisor's notes on this stage (read them; they come from checking the design against the sources):\n{{stage.advice}}\n\nThe approved plan is plan.md in your working folder, with plan-approval.md: what the person asked for when approving it, which you follow as part of the plan; the design is inputs/design.html. Work in repo/: the stage's own copy of the repository (branch {{stage.branch}}), with the work of the stages it depends on already merged in. Follow the plan; where the code shows the plan is wrong, do what the task needs and say why in the commit message.\n\n1. Make the change and its tests, inside the stage's scope.\n2. Run the tests: {{stage.testCommand}} (empty: the repository's own test command, or the one that runs the tests you wrote). Fix until they pass.\n3. Commit in repo/ with git commit (several small commits are fine). Never push: the run is in mode {{mode}} and repo/ has no remote.\n4. Before sending, know what the checks will do: the change may touch only the files plan.md lists under ## Files (tests excepted); an existing test may be deleted or skipped only if the plan's \"Removed or skipped tests:\" line lists it; the whole test command must be green; and the test files you add or change are run on base.txt, the code without your change, where they must fail: give each one an assertion that only your change satisfies.\n5. Send ChangeReady with testCommand = the exact command that shows the stage works (the check runs it again from repo/) and commits = how many commits you made.\n\nIf the stage cannot be done within the plan (another file must change, a test must go), do not work around it: send PlanChangeNeeded saying what must change in the plan and why; the plan goes back to the planner and the person.\n\nIf a check refuses the stage and the stage honestly cannot satisfy it, do not work around it (never a test that fails on purpose, never a file left out to please a check): send GateDecisionNeeded with gates = the checks to waive, comma separated, among discriminate (the changed tests cannot fail on base.txt because the stage adds no behaviour), planConformance (a file outside the plan must stay) and noChange (the stage's work is already in base.txt, nothing to commit), and reason = why, and what shows the acceptance holds. A person decides: on approval the other checks still run (test protection, the whole suite), then verification and review; otherwise their note comes back to you.\n\nIf you are activated again, a check or a reviewer refused the change and the message says why: fix it in repo/, commit, and send ChangeReady again.",
+        "agentProfile": "{{stage.devProfile}}",
+        "maxRounds": 8,
+        "events": {
+          "ChangeReady": {
+            "description": "The change is committed in repo/ and its tests pass.",
+            "payload": {
+              "testCommand": {
+                "type": "string",
+                "required": true,
+                "description": "The command, run from repo/, that shows the stage works."
+              },
+              "commits": {
+                "type": "integer",
+                "required": true,
+                "description": "How many commits you made."
+              }
+            },
+            "check": "cd repo && test -z \"$(git status --porcelain)\" && test \"$(git rev-parse HEAD)\" != \"$(cat ../base.txt)\" || { echo 'commit your change in repo/: a clean tree with at least one new commit'; exit 1; }"
+          },
+          "PlanChangeNeeded": {
+            "description": "The approved plan must change before the stage can be done.",
+            "payload": {
+              "reason": {
+                "type": "string",
+                "required": true,
+                "description": "What must change in the plan (files, tests) and why."
+              }
+            }
+          },
+          "GateDecisionNeeded": {
+            "description": "A check refused the stage and the stage cannot satisfy it honestly: a person decides whether to waive it.",
+            "payload": {
+              "gates": {
+                "type": "string",
+                "required": true,
+                "description": "Checks to waive, comma separated: discriminate, planConformance, noChange."
+              },
+              "reason": {
+                "type": "string",
+                "required": true,
+                "description": "Why the stage cannot satisfy them, and what shows the acceptance holds."
+              }
+            },
+            "check": "\"$GANTRY_PACK_DIR/bin/waiver.mjs\" request"
+          }
+        },
+        "outputs": [
+          "waiver-request.md"
+        ]
+      },
+      {
+        "name": "gateDecision",
+        "type": "human",
+        "runsOn": "owner",
+        "approvers": {
+          "roles": [],
+          "users": [],
+          "distinctFrom": []
+        },
+        "reviewOutputs": [
+          "waiver-request.md",
+          "gates.json",
+          "plan.md"
+        ],
+        "instructions": "The developer of stage {{stage}} ({{stage.title}}) asks you to waive a check it cannot satisfy honestly (waiver-request.md says which and why; gates.json shows the verdicts so far). When the stage is done, this must be true:\n{{stage.acceptance}}\nApprove to record the checks as waived, by you and with your note: test protection and the whole test suite still run, then verification and code review. Request changes saying what the developer must do instead: your note goes back to them."
+      },
+      {
+        "name": "recordWaiver",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/waiver.mjs",
+          "apply"
+        ],
+        "outputs": [
+          "gates.json"
+        ],
+        "env": {
+          "WAIVED_BY": "{{upstream.gateDecision.by}}",
+          "WAIVER_NOTE": "{{upstream.gateDecision.feedback}}",
+          "TEST_COMMAND": "{{upstream.dev.testCommand}}",
+          "STAGE_TEST_COMMAND": "{{stage.testCommand}}",
+          "TEST_PATTERN": "{{testPattern}}"
+        },
+        "timeoutMs": 3600000
+      },
+      {
+        "name": "contractCheck",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/contract-check.mjs"
+        ],
+        "outputs": [
+          "gates.json",
+          "contract-check.json"
+        ],
+        "timeoutMs": 120000,
+        "env": {
+          "CONTRACT": "{{contract}}",
+          "CONTRACT_EXCLUDE": "{{contractExclude}}"
+        }
+      },
+      {
+        "name": "discriminate",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/discriminate.mjs"
+        ],
+        "outputs": [
+          "gates.json"
+        ],
+        "env": {
+          "TEST_COMMAND": "{{upstream.dev.testCommand}}",
+          "STAGE_TEST_COMMAND": "{{stage.testCommand}}",
+          "TEST_PATTERN": "{{testPattern}}"
+        },
+        "timeoutMs": 3600000
+      },
+      {
+        "name": "verify",
+        "type": "agent",
+        "runsOn": "owner",
+        "prompt": "You verify stage {{stage}} of {{ticket}} ({{stage.title}}): does the change make the acceptance true? You did not write it; trust nothing until you have checked it. Do not change the code.\n\nAcceptance:\n{{stage.acceptance}}\n\nThe task:\n{{stage.task}}\n\nThe design advisor's notes on this stage (read them; they come from checking the design against the sources):\n{{stage.advice}}\n\nThe approved plan: plan.md, and plan-approval.md (what the person asked for when approving it: check it too).\n\nThe change: in repo/, the commits after the one in base.txt (git log, git diff $(cat base.txt) HEAD). The developer's test command: {{upstream.dev.testCommand}}.\n\nFor each part of the acceptance, show that it holds: run the tests, read the code, exercise the behaviour. Write verify.md: each part of the acceptance MET or NOT MET with its evidence (the command and its output, file:line), then a last line `Verdict: passed` or `Verdict: refused (<n> findings)`. Then send ReviewFailed with findings = the parts not met and feedback giving each one, its evidence and what to fix; otherwise ReviewPassed with findings 0 and feedback summing up the evidence. Activated again: the developer changed the code; verify it whole again and rewrite verify.md.",
+        "verdict": true,
+        "outputs": [
+          "verify.md",
+          "gates.json"
+        ],
+        "events": {
+          "ReviewPassed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the change (0 when it passes)."
+              }
+            },
+            "check": "test -s verify.md || { echo 'write verify.md first'; exit 1; }; \"$GANTRY_PACK_DIR/bin/gate.mjs\" --from-event verify"
+          },
+          "ReviewFailed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the change (0 when it passes)."
+              }
+            },
+            "check": "test -s verify.md || { echo 'write verify.md first'; exit 1; }; \"$GANTRY_PACK_DIR/bin/gate.mjs\" --from-event verify"
+          }
+        },
+        "agentProfile": "{{stage.verifyProfile}}"
+      },
+      {
+        "name": "aiReview",
+        "type": "agent",
+        "runsOn": "owner",
+        "prompt": "You review the code of stage {{stage}} of {{ticket}} ({{stage.title}}) as a careful senior reviewer would before it is pushed. Do not change the code.\n\nThe change: in repo/, the commits after the one in base.txt. The plan: plan.md, and plan-approval.md (what the person asked for when approving it).\n\nThe design advisor's notes on this stage (read them; they come from checking the design against the sources):\n{{stage.advice}}\n\nReview angles, one pass each over the whole change: {{stage.reviewAngles}}. The repository's own contributor and review guides win over your habits.\n\nLook for: bugs and missed edge cases; error handling; security (input checks, secrets, injection); tests that do not test what they claim; code outside the stage's scope; dead or duplicated code; names and structure that do not fit the repository.\n\nWrite review.md: each finding with file:line, BLOCKING or REMARK, then a last line `Verdict: passed` or `Verdict: refused (<n> findings)`. Then send ReviewFailed with findings = how many block and feedback listing each one and what to do instead; otherwise ReviewPassed with findings 0 and feedback naming the remarks. Never block on taste. Activated again: review the whole change again and rewrite review.md.",
+        "verdict": true,
+        "outputs": [
+          "review.md",
+          "gates.json"
+        ],
+        "events": {
+          "ReviewPassed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the change (0 when it passes)."
+              }
+            },
+            "check": "test -s review.md || { echo 'write review.md first'; exit 1; }; \"$GANTRY_PACK_DIR/bin/gate.mjs\" --from-event aiReview"
+          },
+          "ReviewFailed": {
+            "payload": {
+              "findings": {
+                "type": "integer",
+                "required": true,
+                "description": "How many findings block the change (0 when it passes)."
+              }
+            },
+            "check": "test -s review.md || { echo 'write review.md first'; exit 1; }; \"$GANTRY_PACK_DIR/bin/gate.mjs\" --from-event aiReview"
+          }
+        },
+        "agentProfile": "{{stage.reviewProfile}}"
+      },
+      {
+        "name": "modeGate",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/mode-gate.sh"
+        ],
+        "env": {
+          "MODE": "{{mode}}"
+        },
+        "timeoutMs": 120000
+      },
+      {
+        "name": "shadowReport",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/shadow-report.sh"
+        ],
+        "outputs": [
+          "change.patch",
+          "shadow.md",
+          "change.diff"
+        ],
+        "env": {
+          "TITLE": "{{stage.title}}",
+          "TEST_COMMAND": "{{upstream.dev.testCommand}}",
+          "VERIFY": "{{upstream.verify.feedback}}",
+          "REVIEW": "{{upstream.aiReview.feedback}}"
+        },
+        "timeoutMs": 60000
+      },
+      {
+        "name": "push",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/push.sh"
+        ],
+        "outputs": [
+          "push.md"
+        ],
+        "env": {
+          "GITHUB_REPO": "{{githubRepo}}",
+          "TICKET": "{{ticket}}",
+          "TITLE": "{{stage.title}}",
+          "BASE_BRANCH": "{{branch}}"
+        },
+        "timeoutMs": 180000,
+        "realWrites": [
+          "github"
+        ]
+      },
+      {
+        "name": "reviewUntilMerged",
+        "type": "code_change",
+        "runsOn": "owner",
+        "watch": {
+          "from": "push",
+          "intervalSeconds": 120,
+          "maxDays": 14
+        }
+      },
+      {
+        "name": "doneJira",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/done-jira.mjs"
+        ],
+        "outputs": [
+          "jira-done.md"
+        ],
+        "env": {
+          "MODE": "{{mode}}"
+        },
+        "timeoutMs": 120000,
+        "realWrites": [
+          "jira"
+        ]
+      },
+      {
+        "name": "taskEnd",
+        "type": "bash",
+        "runsOn": "owner",
+        "command": [
+          "./bin/task-end.sh"
+        ],
+        "timeoutMs": 30000
+      }
+    ],
+    "edges": [
+      {
+        "from": "taskPlanner",
+        "on": "PlanReady",
+        "to": "planCheck"
+      },
+      {
+        "from": "planCheck",
+        "on": "BashFailed",
+        "to": "taskPlanner",
+        "when": {
+          "round": {
+            "lt": 5
+          }
+        },
+        "message": "Your plan did not pass its format check (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nFix plan.md and send PlanReady again."
+      },
+      {
+        "from": "planCheck",
+        "on": "BashFailed",
+        "to": "taskPlanner",
+        "when": {
+          "round": {
+            "gte": 5
+          }
+        },
+        "message": "Your plan did not pass its format check:\n\n{{event.payload.outputTail}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "planCheck",
+        "on": "BashCompleted",
+        "to": "planAdvisor"
+      },
+      {
+        "from": "planAdvisor",
+        "on": "ReviewFailed",
+        "to": "taskPlanner",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "lt": 3
+          }
+        },
+        "message": "The plan advisor refused your plan (round {{event.payload.round}}); its advice is in plan-advice.md:\n\n{{event.payload.feedback}}\n\nCheck each finding yourself. Where it holds, revise plan.md; where you disagree, say why under Risks. Then send PlanReady again."
+      },
+      {
+        "from": "planAdvisor",
+        "on": "ReviewFailed",
+        "to": "taskPlanner",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "gte": 3
+          }
+        },
+        "message": "The plan advisor refused your plan again:\n\n{{event.payload.feedback}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "planAdvisor",
+        "on": "ReviewPassed",
+        "to": "planReview"
+      },
+      {
+        "from": "planReview",
+        "on": "ReviewFailed",
+        "to": "taskPlanner",
+        "countsRound": true,
+        "message": "The reviewer sent your plan back (round {{event.payload.round}}):\n\n{{event.payload.feedback}}\n\nRevise plan.md as asked (ask the person with gantry-tool ask_user if it is unclear), then send PlanReady again."
+      },
+      {
+        "from": "planReview",
+        "on": "ReviewPassed",
+        "to": "planApproved"
+      },
+      {
+        "from": "setup",
+        "on": "BashCompleted",
+        "to": "dev"
+      },
+      {
+        "from": "dev",
+        "on": "ChangeReady",
+        "to": "contractCheck"
+      },
+      {
+        "from": "contractCheck",
+        "on": "BashFailed",
+        "to": "dev",
+        "when": {
+          "round": {
+            "lt": 5
+          }
+        },
+        "message": "Your change does not keep to the approved plan (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nRevert what the plan does not cover, or send PlanChangeNeeded if the stage needs it; otherwise commit and send ChangeReady again."
+      },
+      {
+        "from": "contractCheck",
+        "on": "BashFailed",
+        "to": "dev",
+        "when": {
+          "round": {
+            "gte": 5
+          }
+        },
+        "message": "Your change still does not keep to the approved plan:\n\n{{event.payload.outputTail}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "contractCheck",
+        "on": "BashCompleted",
+        "to": "discriminate"
+      },
+      {
+        "from": "discriminate",
+        "on": "BashFailed",
+        "to": "dev",
+        "when": {
+          "round": {
+            "lt": 5
+          }
+        },
+        "message": "The test gate refused your change (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nFix it in repo/, commit, and send ChangeReady again."
+      },
+      {
+        "from": "discriminate",
+        "on": "BashFailed",
+        "to": "dev",
+        "when": {
+          "round": {
+            "gte": 5
+          }
+        },
+        "message": "The test gate refused your change again:\n\n{{event.payload.outputTail}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "discriminate",
+        "on": "BashCompleted",
+        "to": "verify"
+      },
+      {
+        "from": "dev",
+        "on": "PlanChangeNeeded",
+        "to": "taskPlanner",
+        "countsRound": true,
+        "message": "The developer needs the approved plan to change before the stage can be done (round {{event.payload.round}}):\n\n{{event.payload.reason}}\n\nRevise plan.md (check the claim against the code yourself; under Risks, say what changed and why), then send PlanReady again: the plan goes back to its checks and to the person."
+      },
+      {
+        "from": "verify",
+        "on": "ReviewFailed",
+        "to": "dev",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "lt": 5
+          }
+        },
+        "message": "Verification refused your change (round {{event.payload.round}}); the details are in verify.md:\n\n{{event.payload.feedback}}\n\nFix each part not met in repo/, commit, and send ChangeReady again."
+      },
+      {
+        "from": "verify",
+        "on": "ReviewFailed",
+        "to": "dev",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "gte": 5
+          }
+        },
+        "message": "Verification refused your change again:\n\n{{event.payload.feedback}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "verify",
+        "on": "ReviewPassed",
+        "to": "aiReview"
+      },
+      {
+        "from": "aiReview",
+        "on": "ReviewFailed",
+        "to": "dev",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "lt": 5
+          }
+        },
+        "message": "The code review refused your change (round {{event.payload.round}}); the details are in review.md:\n\n{{event.payload.feedback}}\n\nFix each blocking finding in repo/ (where you disagree, say why in the commit message), commit, and send ChangeReady again."
+      },
+      {
+        "from": "aiReview",
+        "on": "ReviewFailed",
+        "to": "dev",
+        "countsRound": true,
+        "when": {
+          "round": {
+            "gte": 5
+          }
+        },
+        "message": "The code review refused your change again:\n\n{{event.payload.feedback}}\n\nThis is round {{event.payload.round}}: if you cannot see how to fix it, ask the person with gantry-tool ask_user, saying what you tried."
+      },
+      {
+        "from": "aiReview",
+        "on": "ReviewPassed",
+        "to": "modeGate"
+      },
+      {
+        "from": "modeGate",
+        "on": "ModeShadow",
+        "to": "shadowReport"
+      },
+      {
+        "from": "modeGate",
+        "on": "ModeReal",
+        "to": "push"
+      },
+      {
+        "from": "shadowReport",
+        "on": "BashCompleted",
+        "to": "taskEnd"
+      },
+      {
+        "from": "push",
+        "on": "BashCompleted",
+        "to": "reviewUntilMerged"
+      },
+      {
+        "from": "reviewUntilMerged",
+        "on": "Merged",
+        "to": "doneJira"
+      },
+      {
+        "from": "doneJira",
+        "on": "BashCompleted",
+        "to": "taskEnd"
+      },
+      {
+        "from": "reviewUntilMerged",
+        "on": "ChangesRequested",
+        "to": "dev",
+        "countsRound": true,
+        "message": "The pull request got review comments (round {{event.payload.round}}):\n\n{{event.payload.feedback}}\n\nFix each one in repo/ (where you disagree, say why in the commit message), commit, and send ChangeReady again. The change goes to the same pull request."
+      },
+      {
+        "from": "reviewUntilMerged",
+        "on": "CiFailed",
+        "to": "dev",
+        "countsRound": true,
+        "message": "The checks of the pull request failed (round {{event.payload.round}}):\n\n{{event.payload.feedback}}\n\nFix the cause in repo/ (read the linked logs), commit, and send ChangeReady again. The fix goes to the same pull request."
+      },
+      {
+        "from": "dev",
+        "on": "GateDecisionNeeded",
+        "to": "gateDecision"
+      },
+      {
+        "from": "gateDecision",
+        "on": "ReviewPassed",
+        "to": "recordWaiver"
+      },
+      {
+        "from": "gateDecision",
+        "on": "ReviewFailed",
+        "to": "dev",
+        "countsRound": true,
+        "message": "The person did not waive the check (round {{event.payload.round}}). Their note:\n\n{{event.payload.feedback}}\n\nDo what it asks in repo/, commit, and send ChangeReady again (or GateDecisionNeeded with a new reason if the note invites one)."
+      },
+      {
+        "from": "recordWaiver",
+        "on": "BashCompleted",
+        "to": "verify"
+      },
+      {
+        "from": "recordWaiver",
+        "on": "BashFailed",
+        "to": "dev",
+        "countsRound": true,
+        "message": "The person accepted the waiver, but the stage's other checks still refuse it (round {{event.payload.round}}):\n\n{{event.payload.outputTail}}\n\nFix it in repo/, commit, and send ChangeReady again."
+      },
+      {
+        "from": "planApproved",
+        "on": "BashCompleted",
+        "to": "createJira"
+      },
+      {
+        "from": "createJira",
+        "on": "BashCompleted",
+        "to": "setup"
+      }
+    ]
+  },
+  "systemJobs": [
+    {
+      "name": "summaryRenderer",
+      "command": [
+        "./bin/summary.mjs"
+      ],
+      "outputs": [
+        "summary.html",
+        "summary.json"
+      ],
+      "triggerOnOutput": "gates.json"
+    }
+  ]
+}
