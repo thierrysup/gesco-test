@@ -90,6 +90,8 @@ test('R3: invalid input returns 400 and stores nothing', async () => {
   assert.equal(rows(dbPath).length, 0);
 });
 
+// GET helper: `base` is the '/parts' URL from start(); `p` is the path to request
+// (e.g. '/parts/A-1'), so tests can also try paths that are not under '/parts/'.
 const get = (base, p) => fetch(base.replace(/\/parts$/, '') + p);
 
 test('S1: GET returns the stored part, price as posted', async () => {
@@ -151,6 +153,7 @@ test('S1: /parts/, /parts/a/b and /parts?x=1 stay 404 not found', async () => {
   } finally { await stop(); }
 });
 
+// A request line that new URL() cannot parse must give 404, not crash the process.
 test('S1: an unparsable request target gets 404 and does not crash the server', async () => {
   const net = require('node:net');
   const { url, stop } = await start(tmpDb());
