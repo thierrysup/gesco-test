@@ -89,3 +89,82 @@ test('R3: invalid input returns 400 and stores nothing', async () => {
   } finally { await stop(); }
   assert.equal(rows(dbPath).length, 0);
 });
+
+const get = (base, p) => fetch(base.replace(/\/parts$/, '') + p);
+
+test('S1: GET returns the stored part, price as posted', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    await post(url, { reference: 'A-1', designation: 'Filtre', price: 12.5 });
+    await post(url, { reference: 'B-2', designation: 'Joint', price: 3 });
+    const res = await get(url, '/parts/A-1');
+    assert.equal(res.status, 200);
+    const b = await res.json();
+    assert.equal(b.reference, 'A-1');
+    assert.equal(b.designation, 'Filtre');
+    assert.equal(b.price, 12.5);
+    assert.equal((await (await get(url, '/parts/B-2')).json()).designation, 'Joint');
+  } finally { await stop(); }
+});
+
+test('S1: GET with encoded space finds the part', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    await post(url, { reference: 'X 1', designation: 'Vis', price: 1 });
+    const res = await get(url, '/parts/X%201');
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).reference, 'X 1');
+  } finally { await stop(); }
+});
+
+test('S1: GET unknown reference gives 404 naming it, also on empty db', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    let res = await get(url, '/parts/UNKNOWN');
+    assert.equal(res.status, 404);
+    assert.ok((await res.json()).error.includes('UNKNOWN'));
+    await post(url, { reference: 'A-1', designation: 'Filtre', price: 1 });
+    res = await get(url, '/parts/NOPE');
+    assert.equal(res.status, 404);
+    assert.ok((await res.json()).error.includes('NOPE'));
+  } finally { await stop(); }
+});
+
+test('S1: non-GET on a part is 405 Allow GET; bad encoding is 400', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const res = await fetch(url + '/A-1', { method: 'DELETE' });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'GET');
+    assert.equal((await get(url, '/parts/%E0%A4%A')).status, 400);
+  } finally { await stop(); }
+});
+
+test('S1: /parts/, /parts/a/b and /parts?x=1 stay 404 not found', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    for (const p of ['/parts/', '/parts/a/b', '/parts?x=1']) {
+      const res = await get(url, p);
+      assert.equal(res.status, 404);
+      assert.equal((await res.json()).error, 'not found');
+    }
+  } finally { await stop(); }
+});
+
+test('S1: an unparsable request target gets 404 and does not crash the server', async () => {
+  const net = require('node:net');
+  const { url, stop } = await start(tmpDb());
+  try {
+    const port = Number(new URL(url).port);
+    const raw = await new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => sock.write('GET http://[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'));
+      let data = '';
+      sock.on('data', (d) => { data += d; });
+      sock.on('end', () => resolve(data));
+      sock.on('error', reject);
+    });
+    assert.match(raw, /^HTTP\/1\.1 404/);
+    assert.match(raw, /not found/);
+    assert.equal((await get(url, '/parts/ZZ')).status, 404);
+  } finally { await stop(); }
+});
