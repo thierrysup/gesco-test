@@ -94,6 +94,7 @@ test('R3: invalid input returns 400 and stores nothing', async () => {
 // (e.g. '/parts/A-1'), so tests can also try paths that are not under '/parts/'.
 const get = (base, p) => fetch(base.replace(/\/parts$/, '') + p);
 
+// R1: a stored part comes back with its own fields and the price as posted (12.5, not 1250); a second part checks the right row is returned.
 test('S1: GET returns the stored part, price as posted', async () => {
   const { url, stop } = await start(tmpDb());
   try {
@@ -109,6 +110,7 @@ test('S1: GET returns the stored part, price as posted', async () => {
   } finally { await stop(); }
 });
 
+// A reference containing a space is found when the URL encodes it as %20.
 test('S1: GET with encoded space finds the part', async () => {
   const { url, stop } = await start(tmpDb());
   try {
@@ -119,6 +121,7 @@ test('S1: GET with encoded space finds the part', async () => {
   } finally { await stop(); }
 });
 
+// R2: an unknown reference gives 404 whose message names it, on an empty database and on a non-empty one.
 test('S1: GET unknown reference gives 404 naming it, also on empty db', async () => {
   const { url, stop } = await start(tmpDb());
   try {
@@ -132,6 +135,7 @@ test('S1: GET unknown reference gives 404 naming it, also on empty db', async ()
   } finally { await stop(); }
 });
 
+// Only GET is allowed on /parts/:reference (405 + Allow: GET); a malformed %-encoding gives 400.
 test('S1: non-GET on a part is 405 Allow GET; bad encoding is 400', async () => {
   const { url, stop } = await start(tmpDb());
   try {
@@ -142,6 +146,7 @@ test('S1: non-GET on a part is 405 Allow GET; bad encoding is 400', async () => 
   } finally { await stop(); }
 });
 
+// Paths that are not exactly one reference segment keep the generic 404 'not found', as on main.
 test('S1: /parts/, /parts/a/b and /parts?x=1 stay 404 not found', async () => {
   const { url, stop } = await start(tmpDb());
   try {
