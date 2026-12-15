@@ -32,6 +32,38 @@ function createServer({ dbPath }) {
     price_cents INTEGER NOT NULL CHECK(price_cents >= 0))`);
   const stmt = db.prepare('INSERT INTO parts(reference, designation, price_cents) VALUES (?, ?, ?)');
 
+  // Lookup by exact reference; the UNIQUE index on reference serves it.
+  const selectStmt = db.prepare('SELECT id, reference, designation, price_cents FROM parts WHERE reference = ?');
+
+  // GET /parts/:reference. Called only when the URL is not exactly '/parts',
+  // so the POST /parts branch (and its 404/405) is never affected.
+  function lookup(req, send) {
+    let pathname;
+    try {
+      // new URL throws on targets such as 'http://[': answer 404 instead of crashing.
+      pathname = new URL(req.url, 'http://x').pathname;
+    } catch {
+      return send(404, { error: 'not found' });
+    }
+    // Exactly one non-empty segment: '/parts/' and '/parts/a/b' stay 404.
+    const m = /^\/parts\/([^/]+)$/.exec(pathname);
+    if (!m) return send(404, { error: 'not found' });
+    if (req.method !== 'GET') {
+      return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+    }
+    let reference;
+    try {
+      // Stored references are trimmed, so the lookup is trimmed too.
+      reference = decodeURIComponent(m[1]).trim();
+    } catch {
+      return send(400, { error: 'reference is not valid URL encoding' });
+    }
+    const row = selectStmt.get(reference);
+    if (!row) return send(404, { error: `reference ${reference} not found` });
+    // Prices are stored in cents; return euros like the POST 201 does.
+    send(200, { id: Number(row.id), reference: row.reference, designation: row.designation, price: row.price_cents / 100 });
+  }
+
   function insert(part) {
     try {
       const r = stmt.run(part.reference, part.designation, part.cents);
@@ -48,11 +80,11 @@ function createServer({ dbPath }) {
   }
 
   const server = http.createServer((req, res) => {
-    const send = (status, body) => {
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+    const send = (status, body, headers) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
       res.end(JSON.stringify(body));
     };
-    if (req.url !== '/parts') return send(404, { error: 'not found' });
+    if (req.url !== '/parts') return lookup(req, send);
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return send(405, { error: 'method not allowed, use POST' });
