@@ -176,3 +176,21 @@ test('S1: an unparsable request target gets 404 and does not crash the server', 
     assert.equal((await get(url, '/parts/ZZ')).status, 404);
   } finally { await stop(); }
 });
+
+// I1: with 500 parts stored, one GET of a stored reference answers 200 in under 2 seconds.
+test('S1: GET of a stored part answers in under 2000 ms', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    for (let i = 1; i <= 500; i++) {
+      const ref = `P-${String(i).padStart(4, '0')}`;
+      assert.equal((await post(url, { reference: ref, designation: `Piece ${i}`, price: 1.5 })).status, 201);
+    }
+    const t0 = performance.now();
+    const res = await get(url, '/parts/P-0250');
+    const body = await res.json();
+    const elapsed = performance.now() - t0;
+    assert.equal(res.status, 200);
+    assert.equal(body.reference, 'P-0250');
+    assert.ok(elapsed < 2000, `GET took ${elapsed} ms`);
+  } finally { await stop(); }
+});
