@@ -23,6 +23,85 @@ function validate(body) {
   return { part: { reference: reference.trim(), designation: designation.trim(), cents } };
 }
 
+function isText(v) {
+  return typeof v === 'string' && v.trim() !== '';
+}
+
+function validateModel(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'body must be a JSON object with brand, model, displacement, type, sold' };
+  }
+  const { brand, model, displacement, type, sold, colors, price, warrantyMonths } = body;
+  if (!isText(brand)) return { error: 'brand is required (non-empty text)' };
+  if (!isText(model)) return { error: 'model is required (non-empty text)' };
+  if (!Number.isInteger(displacement) || displacement <= 0) {
+    return { error: 'displacement must be an integer > 0' };
+  }
+  if (!isText(type)) return { error: 'type is required (non-empty text)' };
+  if (typeof sold !== 'boolean') return { error: 'sold is required (true or false)' };
+  let outColors = null;
+  if (sold || colors !== undefined) {
+    if (!Array.isArray(colors) || colors.length === 0 || !colors.every(isText)) {
+      return { error: 'colors must be a non-empty array of non-empty texts' };
+    }
+    outColors = colors.map((c) => c.trim());
+  }
+  let cents = null;
+  if (sold || price !== undefined) {
+    if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) {
+      return { error: 'price must be a number >= 0' };
+    }
+    cents = Math.round(price * 100);
+    if (Math.abs(cents / 100 - price) > 1e-9) {
+      return { error: 'price must have at most 2 decimals' };
+    }
+  }
+  let warranty = null;
+  if (sold || warrantyMonths !== undefined) {
+    if (!Number.isInteger(warrantyMonths) || warrantyMonths <= 0) {
+      return { error: 'warrantyMonths must be an integer > 0' };
+    }
+    warranty = warrantyMonths;
+  }
+  return {
+    model: {
+      brand: brand.trim(), model: model.trim(), displacement, type: type.trim(), sold,
+      colors: outColors, cents, warrantyMonths: warranty,
+    },
+  };
+}
+
+// Reads the whole request body and parses it as JSON.
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve({ value: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      } catch {
+        resolve({ error: 'body is not valid JSON' });
+      }
+    });
+  });
+}
+
+// Same fields for the POST 201 and the GET 200; prices in euros.
+function toModelJson(row) {
+  return {
+    id: Number(row.id),
+    brand: row.brand,
+    model: row.model,
+    displacement: Number(row.displacement),
+    type: row.type,
+    sold: row.sold === 1,
+    serialNumberRequired: row.serial_required === 1,
+    colors: row.colors_json === null ? null : JSON.parse(row.colors_json),
+    price: row.price_cents === null ? null : Number(row.price_cents) / 100,
+    warrantyMonths: row.warranty_months === null ? null : Number(row.warranty_months),
+  };
+}
+
 function createServer({ dbPath }) {
   const db = new DatabaseSync(dbPath);
   db.exec(`CREATE TABLE IF NOT EXISTS parts(
@@ -30,6 +109,17 @@ function createServer({ dbPath }) {
     reference TEXT NOT NULL UNIQUE,
     designation TEXT NOT NULL,
     price_cents INTEGER NOT NULL CHECK(price_cents >= 0))`);
+  db.exec(`CREATE TABLE IF NOT EXISTS models(
+    id INTEGER PRIMARY KEY,
+    brand TEXT NOT NULL,
+    model TEXT NOT NULL,
+    displacement INTEGER NOT NULL CHECK(displacement > 0),
+    type TEXT NOT NULL,
+    sold INTEGER NOT NULL CHECK(sold IN (0,1)),
+    serial_required INTEGER NOT NULL CHECK(serial_required IN (0,1)),
+    colors_json TEXT,
+    price_cents INTEGER CHECK(price_cents >= 0),
+    warranty_months INTEGER CHECK(warranty_months > 0))`);
   const stmt = db.prepare('INSERT INTO parts(reference, designation, price_cents) VALUES (?, ?, ?)');
 
   // Lookup by exact reference; the UNIQUE index on reference serves it.
@@ -64,6 +154,51 @@ function createServer({ dbPath }) {
     send(200, { id: Number(row.id), reference: row.reference, designation: row.designation, price: row.price_cents / 100 });
   }
 
+  const insertModelStmt = db.prepare(`INSERT INTO models(brand, model, displacement, type, sold,
+    serial_required, colors_json, price_cents, warranty_months) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const selectModelStmt = db.prepare(`SELECT id, brand, model, displacement, type, sold, serial_required,
+    colors_json, price_cents, warranty_months FROM models WHERE id = ?`);
+
+  // POST /models (exact URL).
+  async function handleModels(req, send) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const v = validateModel(body.value);
+    if (v.error) return send(400, { error: v.error });
+    const m = v.model;
+    const row = {
+      brand: m.brand, model: m.model, displacement: m.displacement, type: m.type,
+      sold: m.sold ? 1 : 0,
+      // A sold model is tracked one by one (serial number required).
+      serial_required: m.sold ? 1 : 0,
+      colors_json: m.colors === null ? null : JSON.stringify(m.colors),
+      price_cents: m.cents,
+      warranty_months: m.warrantyMonths,
+    };
+    let r;
+    try {
+      r = insertModelStmt.run(row.brand, row.model, row.displacement, row.type, row.sold,
+        row.serial_required, row.colors_json, row.price_cents, row.warranty_months);
+    } catch {
+      return send(500, { error: 'could not store the model' });
+    }
+    send(201, toModelJson({ id: r.lastInsertRowid, ...row }));
+  }
+
+  // GET /models/:id, seg is one raw URL segment.
+  function getModel(req, send, seg) {
+    if (req.method !== 'GET') {
+      return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+    }
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, { error: 'not found' });
+    const row = selectModelStmt.get(Number(seg));
+    if (!row) return send(404, { error: `model ${seg} not found` });
+    send(200, toModelJson(row));
+  }
+
   function insert(part) {
     try {
       const r = stmt.run(part.reference, part.designation, part.cents);
@@ -84,6 +219,10 @@ function createServer({ dbPath }) {
       res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
       res.end(JSON.stringify(body));
     };
+    // Raw req.url tests only (no new URL): every other URL falls through unchanged.
+    if (req.url === '/models') return handleModels(req, send);
+    const mm = /^\/models\/([^/?#]+)$/.exec(req.url);
+    if (mm) return getModel(req, send, mm[1]);
     if (req.url !== '/parts') return lookup(req, send);
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
