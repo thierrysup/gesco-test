@@ -171,3 +171,173 @@ test('R8: POST /parts and GET /parts/:reference still answer next to suppliers',
     assert.equal(count(dbPath), 1);
   } finally { await stop(); }
 });
+
+// ---- US-06 S3 (R4, I4): usual purchase price of a part at a supplier ----
+
+const put = (url, body, raw) =>
+  fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: raw ? body : JSON.stringify(body) });
+function priceRows(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    return db.prepare('SELECT supplier_id, part_id, price_cents FROM supplier_part_prices ORDER BY part_id').all()
+      .map((r) => ({ supplierId: Number(r.supplier_id), partId: Number(r.part_id), cents: Number(r.price_cents) }));
+  } finally { db.close(); }
+}
+async function addPart(base, reference, price = 10) {
+  const r = await post(`${base}/parts`, { reference, designation: `Pièce ${reference}`, price });
+  assert.equal(r.status, 201);
+  return (await r.json()).id;
+}
+async function addSupplier(url, body) {
+  const r = await post(url, body);
+  assert.equal(r.status, 201);
+  return (await r.json()).id;
+}
+
+test('R4: first PUT /suppliers/:id/parts/:reference returns 201 and stores one row in cents', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const partId = await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    const res = await put(`${url}/${id}/parts/P-1`, { price: 12.5 });
+    assert.equal(res.status, 201);
+    assert.deepEqual(await res.json(), { supplierId: id, reference: 'P-1', price: 12.5, currency: 'CNY' });
+    assert.deepEqual(priceRows(dbPath), [{ supplierId: id, partId, cents: 1250 }]);
+  } finally { await stop(); }
+});
+
+// R4 falsifier: an insert that duplicates instead of replacing.
+test('R4: second PUT replaces the price, returns 200 and keeps one row', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const partId = await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-1`, { price: 12.5 })).status, 201);
+    const res = await put(`${url}/${id}/parts/P-1`, { price: 9.99 });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { supplierId: id, reference: 'P-1', price: 9.99, currency: 'CNY' });
+    assert.deepEqual(priceRows(dbPath), [{ supplierId: id, partId, cents: 999 }]);
+  } finally { await stop(); }
+});
+
+// Advisor trap: the currency is the supplier's (D4), never the body's.
+test('R4: GET /suppliers/:id/parts lists prices by reference in the supplier currency', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    await addPart(base, 'P-2');
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, local);
+    const other = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-2`, { price: 1500 })).status, 201);
+    const withUsd = await put(`${url}/${id}/parts/P-1`, { price: 2000, currency: 'USD' });
+    assert.equal(withUsd.status, 201);
+    assert.equal((await withUsd.json()).currency, 'XAF');
+    assert.equal((await put(`${url}/${other}/parts/P-1`, { price: 3 })).status, 201);
+    const res = await fetch(`${url}/${id}/parts`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), [
+      { reference: 'P-1', designation: 'Pièce P-1', price: 2000, currency: 'XAF' },
+      { reference: 'P-2', designation: 'Pièce P-2', price: 1500, currency: 'XAF' },
+    ]);
+    const res2 = await fetch(`${url}/${other}/parts`);
+    assert.deepEqual(await res2.json(), [
+      { reference: 'P-1', designation: 'Pièce P-1', price: 3, currency: 'CNY' },
+    ]);
+  } finally { await stop(); }
+});
+
+test('R4: GET /suppliers/:id/parts for a supplier without prices returns 200 []', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const id = await addSupplier(url, foreign);
+    const res = await fetch(`${url}/${id}/parts`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), []);
+  } finally { await stop(); }
+});
+
+// R4 falsifier: a store with no existence check (K4).
+test('R4: unknown supplier or part returns 404 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-1`, { price: 1 })).status, 201);
+    const before = priceRows(dbPath);
+    const s = await put(`${url}/999/parts/P-1`, { price: 2 });
+    assert.equal(s.status, 404);
+    assert.deepEqual(await s.json(), { error: 'supplier 999 not found' });
+    const p = await put(`${url}/${id}/parts/NOPE`, { price: 2 });
+    assert.equal(p.status, 404);
+    assert.deepEqual(await p.json(), { error: 'part NOPE not found' });
+    const g = await fetch(`${url}/999/parts`);
+    assert.equal(g.status, 404);
+    assert.deepEqual(await g.json(), { error: 'supplier 999 not found' });
+    assert.deepEqual(priceRows(dbPath), before);
+  } finally { await stop(); }
+});
+
+test('R4: invalid price returns 400 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    const target = `${url}/${id}/parts/P-1`;
+    for (const body of [{ price: -1 }, { price: 1.234 }, { price: '12' }, {}, [12]]) {
+      const res = await put(target, body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(typeof (await res.json()).error, 'string');
+    }
+    const bad = await put(target, '{"price":', true);
+    assert.equal(bad.status, 400);
+    assert.deepEqual(await bad.json(), { error: 'body is not valid JSON' });
+    assert.deepEqual(priceRows(dbPath), []);
+    assert.equal((await put(target, { price: 0 })).status, 201);
+  } finally { await stop(); }
+});
+
+test('R4: wrong methods on the price routes return 405 with Allow', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    const d = await fetch(`${url}/${id}/parts/P-1`, { method: 'DELETE' });
+    assert.equal(d.status, 405);
+    assert.equal(d.headers.get('allow'), 'PUT');
+    const p = await post(`${url}/${id}/parts`, {});
+    assert.equal(p.status, 405);
+    assert.equal(p.headers.get('allow'), 'GET');
+  } finally { await stop(); }
+});
+
+// R8: the parts route answers as before once prices are recorded.
+test('R8: GET /parts/:reference unchanged after a purchase price is recorded', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    await addPart(base, 'P-1', 12.5);
+    const id = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-1`, { price: 3 })).status, 201);
+    const g = await fetch(`${base}/parts/P-1`);
+    assert.equal(g.status, 200);
+    assert.deepEqual(await g.json(), { id: 1, reference: 'P-1', designation: 'Pièce P-1', price: 12.5 });
+  } finally { await stop(); }
+});
+
+test('R4: a reference that is not valid URL encoding returns 400 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-1`, { price: 1 })).status, 201);
+    const before = priceRows(dbPath);
+    const res = await put(`${url}/${id}/parts/%E0%A4%A`, { price: 2 });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: 'reference is not valid URL encoding' });
+    assert.deepEqual(priceRows(dbPath), before);
+  } finally { await stop(); }
+});

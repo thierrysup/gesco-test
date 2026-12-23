@@ -183,6 +183,7 @@ function createServer({ dbPath }) {
 
   // Lookup by exact reference; the UNIQUE index on reference serves it.
   const selectStmt = db.prepare('SELECT id, reference, designation, price_cents FROM parts WHERE reference = ?');
+  const prices = require('./prices.js').mount(db);
 
   // GET /parts/:reference. Called only when the URL is not exactly '/parts',
   // so the POST /parts branch (and its 404/405) is never affected.
@@ -347,7 +348,8 @@ function createServer({ dbPath }) {
     if (mm) return getModel(req, send, mm[1]);
     if (req.url === '/compatibilities') return handleCompatibilities(req, send);
     if (req.url === '/equivalences') return handleEquivalences(req, send);
-    if (req.url !== '/parts') return lookup(req, send);
+    if (prices.handle(req, send)) return;
+    if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return send(405, { error: 'method not allowed, use POST' });
