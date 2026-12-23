@@ -98,6 +98,20 @@ function validateCompatibility(body) {
   };
 }
 
+// D6: equivalence is symmetric; self-equivalence is refused before any lookup.
+function validateEquivalence(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'body must be a JSON object with reference, equivalentTo' };
+  }
+  const { reference, equivalentTo } = body;
+  if (!isText(reference)) return { error: 'reference is required (non-empty text)' };
+  if (!isText(equivalentTo)) return { error: 'equivalentTo is required (non-empty text)' };
+  const a = reference.trim();
+  const b = equivalentTo.trim();
+  if (a === b) return { error: 'a part cannot be equivalent to itself' };
+  return { equiv: { reference: a, equivalentTo: b } };
+}
+
 // Reads the whole request body and parses it as JSON.
 function readJson(req) {
   return new Promise((resolve) => {
@@ -158,6 +172,13 @@ function createServer({ dbPath }) {
   // two rows without years collide too.
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS compatibilities_identity
     ON compatibilities(part_id, model_id, COALESCE(year_from, 0), COALESCE(year_to, 0))`);
+  // A pair is stored once, ordered (D6): the reversed pair hits the same UNIQUE.
+  db.exec(`CREATE TABLE IF NOT EXISTS part_equivalences(
+    id INTEGER PRIMARY KEY,
+    part_a_id INTEGER NOT NULL REFERENCES parts(id),
+    part_b_id INTEGER NOT NULL REFERENCES parts(id),
+    CHECK(part_a_id < part_b_id),
+    UNIQUE(part_a_id, part_b_id))`);
   const stmt = db.prepare('INSERT INTO parts(reference, designation, price_cents) VALUES (?, ?, ?)');
 
   // Lookup by exact reference; the UNIQUE index on reference serves it.
@@ -267,6 +288,37 @@ function createServer({ dbPath }) {
     send(201, { id: Number(r.lastInsertRowid), ...c });
   }
 
+  const insertEquivStmt = db.prepare('INSERT INTO part_equivalences(part_a_id, part_b_id) VALUES (?, ?)');
+
+  // POST /equivalences (exact URL).
+  async function handleEquivalences(req, send) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const v = validateEquivalence(body.value);
+    if (v.error) return send(400, { error: v.error });
+    const e = v.equiv;
+    // Foreign keys are not enforced: check both parts exist here.
+    const pa = selectPartIdStmt.get(e.reference);
+    if (!pa) return send(404, { error: `part ${e.reference} not found` });
+    const pb = selectPartIdStmt.get(e.equivalentTo);
+    if (!pb) return send(404, { error: `part ${e.equivalentTo} not found` });
+    const idA = Number(pa.id);
+    const idB = Number(pb.id);
+    let r;
+    try {
+      r = insertEquivStmt.run(Math.min(idA, idB), Math.max(idA, idB));
+    } catch (err) {
+      if (String(err && err.message).includes('UNIQUE constraint failed')) {
+        return send(409, { error: `parts ${e.reference} and ${e.equivalentTo} are already equivalent` });
+      }
+      return send(500, { error: 'could not store the equivalence' });
+    }
+    send(201, { id: Number(r.lastInsertRowid), ...e });
+  }
+
   function insert(part) {
     try {
       const r = stmt.run(part.reference, part.designation, part.cents);
@@ -292,6 +344,7 @@ function createServer({ dbPath }) {
     const mm = /^\/models\/([^/?#]+)$/.exec(req.url);
     if (mm) return getModel(req, send, mm[1]);
     if (req.url === '/compatibilities') return handleCompatibilities(req, send);
+    if (req.url === '/equivalences') return handleEquivalences(req, send);
     if (req.url !== '/parts') return lookup(req, send);
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
