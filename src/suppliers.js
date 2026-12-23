@@ -77,6 +77,23 @@ function readJson(req) {
   });
 }
 
+// US-06 S3: usual purchase price, same rule as validate() in server.js. The
+// currency is never read from the body: it is the supplier's default (D4).
+function validatePrice(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'body must be a JSON object with price' };
+  }
+  const { price } = body;
+  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) {
+    return { error: 'price must be a number >= 0' };
+  }
+  const cents = Math.round(price * 100);
+  if (Math.abs(cents / 100 - price) > 1e-9) {
+    return { error: 'price must have at most 2 decimals' };
+  }
+  return { cents };
+}
+
 // Same fields for the POST 201 and the GET 200.
 function toSupplierJson(row) {
   return {
@@ -104,6 +121,74 @@ function mount(db) {
     lead_time_days) VALUES (?, ?, ?, ?, ?, ?)`);
   const selectStmt = db.prepare(`SELECT id, name, country, currency, niu, contacts_json, lead_time_days
     FROM suppliers WHERE id = ?`);
+  // One row per (supplier, part): the composite key makes PUT a replace (D4).
+  db.exec(`CREATE TABLE IF NOT EXISTS supplier_part_prices(
+    supplier_id INTEGER NOT NULL,
+    part_id INTEGER NOT NULL,
+    price_cents INTEGER NOT NULL CHECK(price_cents >= 0),
+    PRIMARY KEY(supplier_id, part_id))`);
+  const supplierCurrencyStmt = db.prepare('SELECT id, currency FROM suppliers WHERE id = ?');
+  // server.js creates parts before mounting this module.
+  const partIdStmt = db.prepare('SELECT id FROM parts WHERE reference = ?');
+  const priceExistsStmt = db.prepare(
+    'SELECT 1 AS x FROM supplier_part_prices WHERE supplier_id = ? AND part_id = ?');
+  const upsertPriceStmt = db.prepare(`INSERT INTO supplier_part_prices(supplier_id, part_id, price_cents)
+    VALUES (?, ?, ?) ON CONFLICT(supplier_id, part_id) DO UPDATE SET price_cents = excluded.price_cents`);
+  const listPricesStmt = db.prepare(`SELECT p.reference, p.designation, sp.price_cents
+    FROM supplier_part_prices sp JOIN parts p ON p.id = sp.part_id
+    WHERE sp.supplier_id = ? ORDER BY p.reference`);
+
+  // Unknown or non-numeric id: null (the caller answers 404).
+  function findSupplier(seg) {
+    if (!/^[1-9][0-9]*$/.test(seg)) return null;
+    return supplierCurrencyStmt.get(Number(seg)) || null;
+  }
+
+  // PUT /suppliers/:id/parts/:reference {price}: 201 when new, 200 when replaced.
+  async function putPrice(req, send, seg, rawRef) {
+    if (req.method !== 'PUT') {
+      return send(405, { error: 'method not allowed, use PUT' }, { Allow: 'PUT' });
+    }
+    const supplier = findSupplier(seg);
+    if (!supplier) return send(404, { error: `supplier ${seg} not found` });
+    let reference;
+    try {
+      reference = decodeURIComponent(rawRef).trim();
+    } catch {
+      return send(400, { error: 'reference is not valid URL encoding' });
+    }
+    // Foreign keys are not enforced: check the part exists here (K4).
+    const part = partIdStmt.get(reference);
+    if (!part) return send(404, { error: `part ${reference} not found` });
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const v = validatePrice(body.value);
+    if (v.error) return send(400, { error: v.error });
+    const supplierId = Number(supplier.id);
+    const partId = Number(part.id);
+    let existed;
+    try {
+      existed = priceExistsStmt.get(supplierId, partId) !== undefined;
+      upsertPriceStmt.run(supplierId, partId, v.cents);
+    } catch {
+      return send(500, { error: 'could not store the purchase price' });
+    }
+    send(existed ? 200 : 201, { supplierId, reference, price: v.cents / 100, currency: supplier.currency });
+  }
+
+  // GET /suppliers/:id/parts: the supplier's usual prices, in its currency.
+  function listPrices(req, send, seg) {
+    if (req.method !== 'GET') {
+      return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+    }
+    const supplier = findSupplier(seg);
+    if (!supplier) return send(404, { error: `supplier ${seg} not found` });
+    const rows = listPricesStmt.all(Number(supplier.id));
+    send(200, rows.map((r) => ({
+      reference: r.reference, designation: r.designation,
+      price: r.price_cents / 100, currency: supplier.currency,
+    })));
+  }
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -146,8 +231,17 @@ function mount(db) {
     }
     const m = /^\/suppliers\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
-    // Sub-paths (S3 adds /suppliers/:id/parts/:reference here) are not served yet.
     if (m[2] !== undefined) {
+      const pm = /^\/parts\/([^/?#]+)$/.exec(m[2]);
+      if (pm) {
+        putPrice(req, send, m[1], pm[1]);
+        return true;
+      }
+      if (m[2] === '/parts') {
+        listPrices(req, send, m[1]);
+        return true;
+      }
+      // Any other sub-path is not served.
       send(404, { error: 'not found' });
       return true;
     }
