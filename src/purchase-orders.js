@@ -139,6 +139,37 @@ function mount(db) {
     FROM purchase_order_lines l LEFT JOIN parts p ON p.id = l.part_id
     WHERE l.order_id = ? ORDER BY l.id`);
 
+  // R6 (D5): status transitions. Each transition is ONE conditional UPDATE: the
+  // WHERE clause holds the rule, so SQLite checks it and writes in the same
+  // statement. A SELECT then an UPDATE would leave a gap where another request
+  // could change the order in between (e.g. send and cancel at the same time).
+  // `changes` tells the handler the result: 1 = the transition was done,
+  // 0 = the rule refused it (or the order does not exist).
+  const [, SENT, CANCELLED] = STATUSES;
+
+  // Send: BROUILLON -> ENVOYÉE. `status = 'BROUILLON'` makes a second send,
+  // or a send after cancel, change nothing (0 rows), hence the 409.
+  const sendStmt = db.prepare(`UPDATE purchase_orders SET status = '${SENT}'
+    WHERE id = ? AND status = 'BROUILLON'`);
+
+  // Cancel: BROUILLON or ENVOYÉE -> ANNULÉE, only while nothing is received.
+  // - `status IN (...)`: an order already cancelled (or received, US-08) is not
+  //   cancelled again.
+  // - the sub-query adds up received_quantity over the order's lines
+  //   (`purchase_orders.id` is the row being updated); COALESCE turns the SUM of
+  //   no line (NULL) into 0. The guard is on the quantities, not on the status,
+  //   so it stays right when US-08 starts writing received_quantity: a received
+  //   order can never be cancelled, whatever its status.
+  const cancelStmt = db.prepare(`UPDATE purchase_orders SET status = '${CANCELLED}'
+    WHERE id = ? AND status IN ('BROUILLON', '${SENT}')
+    AND (SELECT COALESCE(SUM(received_quantity), 0) FROM purchase_order_lines
+         WHERE order_id = purchase_orders.id) = 0`);
+
+  // Same sum, read only after a refused cancel, to say why in the 409 message
+  // (received quantities rather than a wrong status). It decides nothing.
+  const receivedStmt = db.prepare(`SELECT COALESCE(SUM(received_quantity), 0) AS n
+    FROM purchase_order_lines WHERE order_id = ?`);
+
   function readOrder(id) {
     const order = selectOrderStmt.get(id);
     if (!order) return null;
@@ -196,6 +227,25 @@ function mount(db) {
     send(200, order);
   }
 
+  function transition(req, send, seg, action) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    const id = /^[1-9][0-9]*$/.test(seg) ? Number(seg) : null;
+    const order = id === null ? null : selectOrderStmt.get(id);
+    if (!order) return send(404, { error: `purchase order ${seg} not found` });
+    const stmt = action === 'send' ? sendStmt : cancelStmt;
+    // 1 row changed: the rule in the WHERE clause held and the status is written.
+    if (Number(stmt.run(id).changes) === 1) return send(200, readOrder(id));
+    // 0 rows: refused. Re-read the order only to build the 409 message.
+    const current = selectOrderStmt.get(id);
+    if (action === 'cancel' && ['BROUILLON', SENT].includes(current.status)
+        && Number(receivedStmt.get(id).n) > 0) {
+      return send(409, { error: 'cannot cancel a purchase order with received quantities' });
+    }
+    send(409, { error: `cannot ${action} a purchase order in status ${current.status}` });
+  }
+
   // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/purchase-orders') {
@@ -208,7 +258,10 @@ function mount(db) {
     }
     const m = /^\/purchase-orders\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
-    // Sub-paths (S5 adds /send and /cancel here) are not served yet.
+    if (m[2] === '/send' || m[2] === '/cancel') {
+      transition(req, send, m[1], m[2].slice(1));
+      return true;
+    }
     if (m[2] !== undefined) {
       send(404, { error: 'not found' });
       return true;

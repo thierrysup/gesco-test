@@ -240,3 +240,117 @@ test('R8: POST /parts and GET /parts/:reference still work alongside purchase or
     assert.equal((await got.json()).reference, 'BRK-9');
   } finally { await stop(); }
 });
+
+// R6 (I6): status transitions send and cancel.
+const statusOf = (p, id) => all(p, `SELECT status FROM purchase_orders WHERE id = ${id}`)[0].status;
+async function newOrder(base, url) {
+  const f = await fixtures(base);
+  return (await (await post(url, goodOrder(f))).json()).id;
+}
+async function act(url, id, action, status, error) {
+  const res = await fetch(`${url}/${id}/${action}`, { method: 'POST' });
+  assert.equal(res.status, status, `${action} ${id}`);
+  const b = await res.json();
+  if (error !== undefined) assert.equal(b.error, error);
+  return b;
+}
+
+test('R6: send moves BROUILLON to ENVOYÉE', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    assert.equal(statusOf(dbPath, id), 'BROUILLON');
+    const b = await act(url, id, 'send', 200);
+    assert.equal(b.status, 'ENVOYÉE');
+    assert.equal(b.id, id);
+    assert.equal(b.lines.length, 2);
+    assert.equal(statusOf(dbPath, id), 'ENVOYÉE');
+    assert.equal((await (await fetch(`${url}/${id}`)).json()).status, 'ENVOYÉE');
+  } finally { await stop(); }
+});
+
+test('R6: cancel moves BROUILLON to ANNULÉE', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    assert.equal((await act(url, id, 'cancel', 200)).status, 'ANNULÉE');
+    assert.equal(statusOf(dbPath, id), 'ANNULÉE');
+  } finally { await stop(); }
+});
+
+test('R6: cancel moves ENVOYÉE to ANNULÉE', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    await act(url, id, 'send', 200);
+    assert.equal((await act(url, id, 'cancel', 200)).status, 'ANNULÉE');
+    assert.equal(statusOf(dbPath, id), 'ANNULÉE');
+  } finally { await stop(); }
+});
+
+test('R6: send twice, send after cancel and cancel twice give 409', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    await act(url, id, 'send', 200);
+    await act(url, id, 'send', 409, 'cannot send a purchase order in status ENVOYÉE');
+    assert.equal(statusOf(dbPath, id), 'ENVOYÉE');
+    await act(url, id, 'cancel', 200);
+    await act(url, id, 'send', 409, 'cannot send a purchase order in status ANNULÉE');
+    assert.equal(statusOf(dbPath, id), 'ANNULÉE');
+    await act(url, id, 'cancel', 409, 'cannot cancel a purchase order in status ANNULÉE');
+    assert.equal(statusOf(dbPath, id), 'ANNULÉE');
+  } finally { await stop(); }
+});
+
+test('R6: cancel gives 409 when a line has a received quantity', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    await act(url, id, 'send', 200);
+    exec(dbPath, `UPDATE purchase_order_lines SET received_quantity = 1
+      WHERE id = (SELECT MIN(id) FROM purchase_order_lines WHERE order_id = ${id})`);
+    await act(url, id, 'cancel', 409, 'cannot cancel a purchase order with received quantities');
+    assert.equal(statusOf(dbPath, id), 'ENVOYÉE');
+    // The guard is the sum of received quantities, not the status (D5).
+    exec(dbPath, `UPDATE purchase_orders SET status = 'BROUILLON' WHERE id = ${id}`);
+    await act(url, id, 'cancel', 409, 'cannot cancel a purchase order with received quantities');
+    assert.equal(statusOf(dbPath, id), 'BROUILLON');
+  } finally { await stop(); }
+});
+
+test('R6: PARTIELLEMENT_REÇUE and REÇUE pass the CHECK but no route reaches or leaves them', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const id = await newOrder(base, url);
+    exec(dbPath, `UPDATE purchase_orders SET status = 'PARTIELLEMENT_REÇUE' WHERE id = ${id}`);
+    await act(url, id, 'send', 409, 'cannot send a purchase order in status PARTIELLEMENT_REÇUE');
+    await act(url, id, 'cancel', 409, 'cannot cancel a purchase order in status PARTIELLEMENT_REÇUE');
+    exec(dbPath, `UPDATE purchase_orders SET status = 'REÇUE' WHERE id = ${id}`);
+    await act(url, id, 'send', 409, 'cannot send a purchase order in status REÇUE');
+    await act(url, id, 'cancel', 409, 'cannot cancel a purchase order in status REÇUE');
+    assert.equal(statusOf(dbPath, id), 'REÇUE');
+    assert.throws(() => exec(dbPath, `UPDATE purchase_orders SET status = 'LIVRÉE' WHERE id = ${id}`), /CHECK/);
+  } finally { await stop(); }
+});
+
+test('R6: transitions on unknown ids give 404, wrong methods give 405', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const id = await newOrder(base, url);
+    await act(url, '999', 'send', 404, 'purchase order 999 not found');
+    await act(url, 'abc', 'cancel', 404, 'purchase order abc not found');
+    for (const action of ['send', 'cancel']) {
+      const res = await fetch(`${url}/${id}/${action}`);
+      assert.equal(res.status, 405);
+      assert.equal(res.headers.get('allow'), 'POST');
+    }
+    assert.equal((await fetch(`${url}/${id}/other`, { method: 'POST' })).status, 404);
+  } finally { await stop(); }
+});
