@@ -71,6 +71,33 @@ function validateModel(body) {
   };
 }
 
+function isYear(v) {
+  return Number.isInteger(v) && v >= 1;
+}
+
+// Years must be integers >= 1: the unique index uses 0 as the "no year" sentinel.
+function validateCompatibility(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'body must be a JSON object with partReference, modelId' };
+  }
+  const { partReference, modelId, yearFrom, yearTo, note } = body;
+  if (!isText(partReference)) return { error: 'partReference is required (non-empty text)' };
+  if (!Number.isInteger(modelId) || modelId < 1) return { error: 'modelId must be an integer >= 1' };
+  const from = yearFrom === undefined || yearFrom === null ? null : yearFrom;
+  const to = yearTo === undefined || yearTo === null ? null : yearTo;
+  if (from !== null && !isYear(from)) return { error: 'yearFrom must be an integer >= 1' };
+  if (to !== null && !isYear(to)) return { error: 'yearTo must be an integer >= 1' };
+  if (from !== null && to !== null && from > to) return { error: 'yearFrom must be <= yearTo' };
+  let outNote = null;
+  if (note !== undefined && note !== null) {
+    if (typeof note !== 'string') return { error: 'note must be text' };
+    outNote = note.trim() || null;
+  }
+  return {
+    compat: { partReference: partReference.trim(), modelId, yearFrom: from, yearTo: to, note: outNote },
+  };
+}
+
 // Reads the whole request body and parses it as JSON.
 function readJson(req) {
   return new Promise((resolve) => {
@@ -120,6 +147,17 @@ function createServer({ dbPath }) {
     colors_json TEXT,
     price_cents INTEGER CHECK(price_cents >= 0),
     warranty_months INTEGER CHECK(warranty_months > 0))`);
+  db.exec(`CREATE TABLE IF NOT EXISTS compatibilities(
+    id INTEGER PRIMARY KEY,
+    part_id INTEGER NOT NULL REFERENCES parts(id),
+    model_id INTEGER NOT NULL REFERENCES models(id),
+    year_from INTEGER CHECK(year_from IS NULL OR year_from >= 1),
+    year_to INTEGER CHECK(year_to IS NULL OR year_to >= 1),
+    note TEXT)`);
+  // NULLs are distinct in a plain UNIQUE: COALESCE to 0 (never a valid year) so
+  // two rows without years collide too.
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS compatibilities_identity
+    ON compatibilities(part_id, model_id, COALESCE(year_from, 0), COALESCE(year_to, 0))`);
   const stmt = db.prepare('INSERT INTO parts(reference, designation, price_cents) VALUES (?, ?, ?)');
 
   // Lookup by exact reference; the UNIQUE index on reference serves it.
@@ -199,6 +237,36 @@ function createServer({ dbPath }) {
     send(200, toModelJson(row));
   }
 
+  const insertCompatStmt = db.prepare(`INSERT INTO compatibilities(part_id, model_id, year_from, year_to, note)
+    VALUES (?, ?, ?, ?, ?)`);
+  const selectPartIdStmt = db.prepare('SELECT id FROM parts WHERE reference = ?');
+
+  // POST /compatibilities (exact URL).
+  async function handleCompatibilities(req, send) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const v = validateCompatibility(body.value);
+    if (v.error) return send(400, { error: v.error });
+    const c = v.compat;
+    const part = selectPartIdStmt.get(c.partReference);
+    if (!part) return send(404, { error: `part ${c.partReference} not found` });
+    // Foreign keys are not enforced: check the model exists here.
+    if (!selectModelStmt.get(c.modelId)) return send(404, { error: `model ${c.modelId} not found` });
+    let r;
+    try {
+      r = insertCompatStmt.run(part.id, c.modelId, c.yearFrom, c.yearTo, c.note);
+    } catch (e) {
+      if (String(e && e.message).includes('UNIQUE constraint failed')) {
+        return send(409, { error: `compatibility already declared for part ${c.partReference} and model ${c.modelId}` });
+      }
+      return send(500, { error: 'could not store the compatibility' });
+    }
+    send(201, { id: Number(r.lastInsertRowid), ...c });
+  }
+
   function insert(part) {
     try {
       const r = stmt.run(part.reference, part.designation, part.cents);
@@ -223,6 +291,7 @@ function createServer({ dbPath }) {
     if (req.url === '/models') return handleModels(req, send);
     const mm = /^\/models\/([^/?#]+)$/.exec(req.url);
     if (mm) return getModel(req, send, mm[1]);
+    if (req.url === '/compatibilities') return handleCompatibilities(req, send);
     if (req.url !== '/parts') return lookup(req, send);
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
