@@ -1,0 +1,223 @@
+'use strict';
+// US-07: purchase orders. Mounted by server.js (D2): mount(db) creates the tables
+// and returns { handle }, where handle(req, send) claims only /purchase-orders
+// and /purchase-orders/... and returns true when it answered.
+
+// Status names as in the request (D5), stored as UTF-8. One list for the CHECK.
+const STATUSES = ['BROUILLON', 'ENVOYÉE', 'ANNULÉE', 'PARTIELLEMENT_REÇUE', 'REÇUE'];
+const CURRENCIES = ['XAF', 'USD', 'CNY', 'EUR', 'NGN'];
+
+function isText(v) {
+  return typeof v === 'string' && v.trim() !== '';
+}
+
+function isObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function toCents(price) {
+  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) return null;
+  const cents = Math.round(price * 100);
+  if (Math.abs(cents / 100 - price) > 1e-9) return null;
+  return cents;
+}
+
+// No DB call here: existence is checked by the handler, before any write.
+function validateOrder(body) {
+  if (!isObject(body)) {
+    return { error: 'body must be a JSON object with supplierId, lines' };
+  }
+  const { supplierId, currency, lines } = body;
+  if (!Number.isInteger(supplierId) || supplierId < 1) {
+    return { error: 'supplierId must be an integer >= 1' };
+  }
+  if (currency !== undefined && !CURRENCIES.includes(currency)) {
+    return { error: `currency must be one of ${CURRENCIES.join(', ')}` };
+  }
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return { error: 'an order needs at least one line' };
+  }
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const at = `lines[${i}]`;
+    if (!isObject(l)) return { error: `${at} must be an object` };
+    const hasPart = l.partReference !== undefined;
+    const hasModel = l.modelId !== undefined;
+    if (hasPart === hasModel) {
+      return { error: `${at} needs exactly one of partReference and modelId` };
+    }
+    const line = { partReference: null, modelId: null, color: null };
+    if (hasPart) {
+      if (!isText(l.partReference)) return { error: `${at}.partReference must be non-empty text` };
+      if (l.color !== undefined) return { error: `${at}.color is only for a model line` };
+      line.partReference = l.partReference.trim();
+    } else {
+      if (!Number.isInteger(l.modelId) || l.modelId < 1) {
+        return { error: `${at}.modelId must be an integer >= 1` };
+      }
+      if (!isText(l.color)) return { error: `${at}.color is required for a model line (non-empty text)` };
+      line.modelId = l.modelId;
+      line.color = l.color.trim();
+    }
+    if (!Number.isInteger(l.quantity) || l.quantity <= 0) {
+      return { error: `${at}.quantity must be an integer > 0` };
+    }
+    line.quantity = l.quantity;
+    const cents = toCents(l.price);
+    if (cents === null) return { error: `${at}.price must be a number >= 0 with at most 2 decimals` };
+    line.cents = cents;
+    out.push(line);
+  }
+  return { order: { supplierId, currency: currency === undefined ? null : currency, lines: out } };
+}
+
+// Reads the whole request body and parses it as JSON (same as server.js).
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve({ value: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      } catch {
+        resolve({ error: 'body is not valid JSON' });
+      }
+    });
+  });
+}
+
+// Same body for the POST 201 and the GET 200; remaining is computed, not stored.
+function toOrderJson(order, lines) {
+  return {
+    id: Number(order.id),
+    supplierId: Number(order.supplier_id),
+    status: order.status,
+    currency: order.currency,
+    lines: lines.map((l) => ({
+      id: Number(l.id),
+      partReference: l.reference === null ? null : l.reference,
+      modelId: l.model_id === null ? null : Number(l.model_id),
+      color: l.color === null ? null : l.color,
+      quantityOrdered: Number(l.quantity),
+      receivedQuantity: Number(l.received_quantity),
+      remaining: Number(l.quantity) - Number(l.received_quantity),
+      price: Number(l.price_cents) / 100,
+    })),
+  };
+}
+
+function mount(db) {
+  const statusList = STATUSES.map((s) => `'${s}'`).join(',');
+  db.exec(`CREATE TABLE IF NOT EXISTS purchase_orders(
+    id INTEGER PRIMARY KEY,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    status TEXT NOT NULL DEFAULT 'BROUILLON' CHECK(status IN (${statusList})),
+    currency TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')))`);
+  db.exec(`CREATE TABLE IF NOT EXISTS purchase_order_lines(
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES purchase_orders(id),
+    part_id INTEGER REFERENCES parts(id),
+    model_id INTEGER REFERENCES models(id),
+    color TEXT,
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    received_quantity INTEGER NOT NULL DEFAULT 0 CHECK(received_quantity >= 0),
+    price_cents INTEGER NOT NULL CHECK(price_cents >= 0),
+    CHECK((part_id IS NULL) <> (model_id IS NULL)))`);
+  // These read suppliers: server.js mounts this module after suppliers (K3).
+  const selectSupplierStmt = db.prepare('SELECT id, currency FROM suppliers WHERE id = ?');
+  const selectPartStmt = db.prepare('SELECT id FROM parts WHERE reference = ?');
+  const selectModelStmt = db.prepare('SELECT id, sold, colors_json FROM models WHERE id = ?');
+  const insertOrderStmt = db.prepare(`INSERT INTO purchase_orders(supplier_id, status, currency)
+    VALUES (?, 'BROUILLON', ?)`);
+  const insertLineStmt = db.prepare(`INSERT INTO purchase_order_lines(order_id, part_id, model_id, color,
+    quantity, price_cents) VALUES (?, ?, ?, ?, ?, ?)`);
+  const selectOrderStmt = db.prepare('SELECT id, supplier_id, status, currency FROM purchase_orders WHERE id = ?');
+  const selectLinesStmt = db.prepare(`SELECT l.id, p.reference, l.model_id, l.color, l.quantity,
+    l.received_quantity, l.price_cents
+    FROM purchase_order_lines l LEFT JOIN parts p ON p.id = l.part_id
+    WHERE l.order_id = ? ORDER BY l.id`);
+
+  function readOrder(id) {
+    const order = selectOrderStmt.get(id);
+    if (!order) return null;
+    return toOrderJson(order, selectLinesStmt.all(id));
+  }
+
+  async function create(req, send) {
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const v = validateOrder(body.value);
+    if (v.error) return send(400, { error: v.error });
+    const o = v.order;
+    // Foreign keys are not enforced (K4): check everything before any write.
+    const supplier = selectSupplierStmt.get(o.supplierId);
+    if (!supplier) return send(404, { error: `supplier ${o.supplierId} not found` });
+    const rows = [];
+    for (const l of o.lines) {
+      if (l.partReference !== null) {
+        const part = selectPartStmt.get(l.partReference);
+        if (!part) return send(404, { error: `part ${l.partReference} not found` });
+        rows.push({ partId: Number(part.id), modelId: null, color: null, ...l });
+        continue;
+      }
+      const model = selectModelStmt.get(l.modelId);
+      if (!model) return send(404, { error: `model ${l.modelId} not found` });
+      if (model.sold !== 1) return send(400, { error: `model ${l.modelId} is not sold` });
+      const colors = model.colors_json === null ? [] : JSON.parse(model.colors_json);
+      if (!colors.includes(l.color)) {
+        return send(400, { error: `color ${l.color} is not a color of model ${l.modelId}` });
+      }
+      rows.push({ partId: null, ...l });
+    }
+    const currency = o.currency === null ? supplier.currency : o.currency;
+    let orderId;
+    try {
+      db.exec('BEGIN');
+      orderId = Number(insertOrderStmt.run(o.supplierId, currency).lastInsertRowid);
+      for (const r of rows) {
+        insertLineStmt.run(orderId, r.partId, r.modelId, r.color, r.quantity, r.cents);
+      }
+      db.exec('COMMIT');
+    } catch {
+      try { db.exec('ROLLBACK'); } catch {}
+      return send(500, { error: 'could not store the purchase order' });
+    }
+    send(201, readOrder(orderId));
+  }
+
+  function read(req, send, seg) {
+    if (req.method !== 'GET') {
+      return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+    }
+    const order = /^[1-9][0-9]*$/.test(seg) ? readOrder(Number(seg)) : null;
+    if (!order) return send(404, { error: `purchase order ${seg} not found` });
+    send(200, order);
+  }
+
+  // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
+  function handle(req, send) {
+    if (req.url === '/purchase-orders') {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        create(req, send);
+      }
+      return true;
+    }
+    const m = /^\/purchase-orders\/([^/?#]+)(\/.*)?$/.exec(req.url);
+    if (!m) return false;
+    // Sub-paths (S5 adds /send and /cancel here) are not served yet.
+    if (m[2] !== undefined) {
+      send(404, { error: 'not found' });
+      return true;
+    }
+    read(req, send, m[1]);
+    return true;
+  }
+
+  return { handle };
+}
+
+module.exports = { mount };
