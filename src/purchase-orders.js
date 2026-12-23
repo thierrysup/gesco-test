@@ -139,6 +139,18 @@ function mount(db) {
     FROM purchase_order_lines l LEFT JOIN parts p ON p.id = l.part_id
     WHERE l.order_id = ? ORDER BY l.id`);
 
+  // R6 (D5): each transition is one conditional UPDATE, so check and write are atomic.
+  // The cancel guard is the sum of received quantities, which US-08 will write.
+  const [, SENT, CANCELLED] = STATUSES;
+  const sendStmt = db.prepare(`UPDATE purchase_orders SET status = '${SENT}'
+    WHERE id = ? AND status = 'BROUILLON'`);
+  const cancelStmt = db.prepare(`UPDATE purchase_orders SET status = '${CANCELLED}'
+    WHERE id = ? AND status IN ('BROUILLON', '${SENT}')
+    AND (SELECT COALESCE(SUM(received_quantity), 0) FROM purchase_order_lines
+         WHERE order_id = purchase_orders.id) = 0`);
+  const receivedStmt = db.prepare(`SELECT COALESCE(SUM(received_quantity), 0) AS n
+    FROM purchase_order_lines WHERE order_id = ?`);
+
   function readOrder(id) {
     const order = selectOrderStmt.get(id);
     if (!order) return null;
@@ -196,6 +208,23 @@ function mount(db) {
     send(200, order);
   }
 
+  function transition(req, send, seg, action) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    const id = /^[1-9][0-9]*$/.test(seg) ? Number(seg) : null;
+    const order = id === null ? null : selectOrderStmt.get(id);
+    if (!order) return send(404, { error: `purchase order ${seg} not found` });
+    const stmt = action === 'send' ? sendStmt : cancelStmt;
+    if (Number(stmt.run(id).changes) === 1) return send(200, readOrder(id));
+    const current = selectOrderStmt.get(id);
+    if (action === 'cancel' && ['BROUILLON', SENT].includes(current.status)
+        && Number(receivedStmt.get(id).n) > 0) {
+      return send(409, { error: 'cannot cancel a purchase order with received quantities' });
+    }
+    send(409, { error: `cannot ${action} a purchase order in status ${current.status}` });
+  }
+
   // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/purchase-orders') {
@@ -208,7 +237,10 @@ function mount(db) {
     }
     const m = /^\/purchase-orders\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
-    // Sub-paths (S5 adds /send and /cancel here) are not served yet.
+    if (m[2] === '/send' || m[2] === '/cancel') {
+      transition(req, send, m[1], m[2].slice(1));
+      return true;
+    }
     if (m[2] !== undefined) {
       send(404, { error: 'not found' });
       return true;
