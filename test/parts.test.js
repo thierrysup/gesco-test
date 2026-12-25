@@ -194,3 +194,46 @@ test('S1: GET of a stored part answers in under 2000 ms', async () => {
     assert.ok(elapsed < 2000, `GET took ${elapsed} ms`);
   } finally { await stop(); }
 });
+
+// PRIX-MAX R1: a price whose cents are not a safe integer must be refused on write.
+// Before the fix, POST stored it (201) and the next GET crashed the process:
+// selectStmt.get threw ERR_OUT_OF_RANGE ("Value is too large to be represented as a JavaScript number").
+// The 400 is asserted first so that, without the fix, the test fails before any GET that could crash.
+test('PRIX-MAX R1: price whose cents are not a safe integer is refused with 400 and nothing is stored', async () => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    // 90071992547409.92 is the smallest unsafe price (cents 9007199254740992 = 2^53); keep it literal.
+    for (const [ref, price] of [['BIG', 100000000000000], ['BIG2', 90071992547409.92]]) {
+      const res = await post(url, { reference: ref, designation: 'Moteur', price });
+      assert.equal(res.status, 400, `price ${price}`);
+      const { error } = await res.json();
+      assert.match(error, /price/);
+      assert.match(error, /too large/);
+      assert.equal((await get(url, `/parts/${ref}`)).status, 404);
+    }
+    // The server still answers.
+    assert.equal((await post(url, { reference: 'OK-1', designation: 'Filtre', price: 1 })).status, 201);
+    assert.equal((await get(url, '/parts/OK-1')).status, 200);
+  } finally { await stop(); }
+  assert.deepEqual(rows(dbPath, "SELECT * FROM parts WHERE reference IN ('BIG','BIG2')"), []);
+});
+
+// PRIX-MAX R2: ordinary prices and the largest safe cents value are still accepted.
+test('PRIX-MAX R2: ordinary prices and the largest safe cents value are still accepted', async () => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    for (const [ref, price, cents] of [['P-0', 0, 0], ['P-1999', 19.99, 1999], ['P-1M', 1000000, 100000000]]) {
+      assert.equal((await post(url, { reference: ref, designation: 'Piece', price })).status, 201, `price ${price}`);
+      const res = await get(url, `/parts/${ref}`);
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).price, price);
+      assert.equal(rows(dbPath, `SELECT * FROM parts WHERE reference='${ref}'`)[0].price_cents, cents);
+    }
+    // Float-sensitive boundary (checked on Node v24.23.0): this literal parses to cents
+    // 9007199254740991 = Number.MAX_SAFE_INTEGER, so it must be accepted. Keep it literal.
+    assert.equal((await post(url, { reference: 'MAX', designation: 'Piece', price: 90071992547409.91 })).status, 201);
+    assert.equal(rows(dbPath, "SELECT * FROM parts WHERE reference='MAX'")[0].price_cents, Number.MAX_SAFE_INTEGER);
+  } finally { await stop(); }
+});

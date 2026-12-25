@@ -17,6 +17,9 @@ function validate(body) {
     return { error: 'price must be a number >= 0' };
   }
   const cents = Math.round(price * 100);
+  if (!Number.isSafeInteger(cents)) {
+    return { error: 'price is too large: its value in cents must be a safe integer' };
+  }
   if (Math.abs(cents / 100 - price) > 1e-9) {
     return { error: 'price must have at most 2 decimals' };
   }
