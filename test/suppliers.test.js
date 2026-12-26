@@ -341,3 +341,42 @@ test('R4: a reference that is not valid URL encoding returns 400 and stores noth
     assert.deepEqual(priceRows(dbPath), before);
   } finally { await stop(); }
 });
+
+// PRIX-MAX-2: a price whose cents are not a safe integer is refused on write.
+// 90071992547409.92 is the smallest unsafe price (2^53 cents), 90071992547409.91 the
+// largest safe one (Number.MAX_SAFE_INTEGER cents). Keep them literal.
+const TOO_LARGE = [1000000000000000, 90071992547409.92];
+const TOO_LARGE_ERROR = 'price is too large: its value in cents must be a safe integer';
+
+test('PRIX-MAX-2 R2: PUT /suppliers/:id/parts/:reference refuses a too-large price and keeps the stored one', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const partId = await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    const target = `${url}/${id}/parts/P-1`;
+    const refuseAll = async (expectedRows) => {
+      for (const price of TOO_LARGE) {
+        const res = await put(target, { price });
+        assert.equal(res.status, 400, `price ${price}`);
+        assert.deepEqual(await res.json(), { error: TOO_LARGE_ERROR });
+        assert.deepEqual(priceRows(dbPath), expectedRows);
+      }
+    };
+    await refuseAll([]);
+    assert.equal((await put(target, { price: 12.5 })).status, 201);
+    await refuseAll([{ supplierId: id, partId, cents: 1250 }]);
+  } finally { await stop(); }
+});
+
+test('PRIX-MAX-2 R4: PUT /suppliers/:id/parts/:reference accepts the largest safe price and GET returns it', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    await addPart(base, 'P-1');
+    const id = await addSupplier(url, foreign);
+    assert.equal((await put(`${url}/${id}/parts/P-1`, { price: 90071992547409.91 })).status, 201);
+    const res = await fetch(`${url}/${id}/parts`);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).map((p) => p.price), [90071992547409.91]);
+  } finally { await stop(); }
+});

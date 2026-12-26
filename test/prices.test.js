@@ -185,3 +185,33 @@ test('R8: GET /parts/:reference error answers are unchanged', async () => {
     assert.deepEqual(await sub.json(), { error: 'not found' });
   });
 });
+
+// PRIX-MAX-2: a price whose cents are not a safe integer is refused on write.
+// 90071992547409.92 is the smallest unsafe price (2^53 cents), 90071992547409.91 the
+// largest safe one (Number.MAX_SAFE_INTEGER cents). Keep them literal.
+const TOO_LARGE = [1000000000000000, 90071992547409.92];
+const TOO_LARGE_ERROR = 'price is too large: its value in cents must be a safe integer';
+
+test('PRIX-MAX-2 R2: POST /parts/:reference/prices refuses a too-large price with 400 and stores nothing', async () => {
+  await withPart(async ({ dbPath, url }) => {
+    for (const price of TOO_LARGE) {
+      const res = await post(url, { price, effectiveDate: '2026-03-01', author: 'gérant' });
+      assert.equal(res.status, 400, `price ${price}`);
+      assert.deepEqual(await res.json(), { error: TOO_LARGE_ERROR });
+      assert.deepEqual(rows(dbPath, 'SELECT id FROM part_price_changes'), []);
+    }
+  });
+});
+
+test('PRIX-MAX-2 R4: POST /parts/:reference/prices accepts the largest safe price and GET returns it', async () => {
+  await withPart(async ({ url }) => {
+    const res = await post(url, { price: 90071992547409.91, effectiveDate: '2026-03-01', author: 'gérant' });
+    assert.equal(res.status, 201);
+    const history = await fetch(url);
+    assert.equal(history.status, 200);
+    assert.deepEqual((await history.json()).map((r) => r.newPrice), [90071992547409.91]);
+    const at = await fetch(`${url}?at=2026-03-01`);
+    assert.equal(at.status, 200);
+    assert.equal((await at.json()).price, 90071992547409.91);
+  });
+});

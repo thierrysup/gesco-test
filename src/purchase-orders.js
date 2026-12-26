@@ -15,11 +15,16 @@ function isObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+// Returns { cents } or { error }; the caller prefixes the error with the line.
 function toCents(price) {
-  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) return null;
+  const invalid = { error: 'price must be a number >= 0 with at most 2 decimals' };
+  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) return invalid;
   const cents = Math.round(price * 100);
-  if (Math.abs(cents / 100 - price) > 1e-9) return null;
-  return cents;
+  if (!Number.isSafeInteger(cents)) {
+    return { error: 'price is too large: its value in cents must be a safe integer' };
+  }
+  if (Math.abs(cents / 100 - price) > 1e-9) return invalid;
+  return { cents };
 }
 
 // No DB call here: existence is checked by the handler, before any write.
@@ -64,8 +69,8 @@ function validateOrder(body) {
       return { error: `${at}.quantity must be an integer > 0` };
     }
     line.quantity = l.quantity;
-    const cents = toCents(l.price);
-    if (cents === null) return { error: `${at}.price must be a number >= 0 with at most 2 decimals` };
+    const { cents, error } = toCents(l.price);
+    if (error) return { error: `${at}.${error}` };
     line.cents = cents;
     out.push(line);
   }

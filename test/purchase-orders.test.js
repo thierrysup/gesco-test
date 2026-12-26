@@ -354,3 +354,49 @@ test('R6: transitions on unknown ids give 404, wrong methods give 405', async ()
     assert.equal((await fetch(`${url}/${id}/other`, { method: 'POST' })).status, 404);
   } finally { await stop(); }
 });
+
+// PRIX-MAX-2: a price whose cents are not a safe integer is refused on write.
+// 90071992547409.92 is the smallest unsafe price (2^53 cents), 90071992547409.91 the
+// largest safe one (Number.MAX_SAFE_INTEGER cents). Keep them literal.
+const TOO_LARGE = [1000000000000000, 90071992547409.92];
+const TOO_LARGE_ERROR = 'price is too large: its value in cents must be a safe integer';
+
+// Without the check, the order is committed, then reading it back throws and the
+// POST is never answered: the timeout makes the test fail instead of hanging.
+test('PRIX-MAX-2 R2: POST /purchase-orders refuses a too-large line price with 400 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const f = await fixtures(base);
+    for (const i of [0, 1]) {
+      for (const price of TOO_LARGE) {
+        const order = goodOrder(f);
+        order.lines[i].price = price;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(order),
+          signal: AbortSignal.timeout(2000),
+        });
+        assert.equal(res.status, 400, `line ${i}, price ${price}`);
+        assert.deepEqual(await res.json(), { error: `lines[${i}].${TOO_LARGE_ERROR}` });
+        assert.equal(countOrders(dbPath), 0);
+        assert.equal(countLines(dbPath), 0);
+      }
+    }
+  } finally { await stop(); }
+});
+
+test('PRIX-MAX-2 R4: POST /purchase-orders accepts the largest safe price and GET returns it', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const order = goodOrder(f);
+    order.lines[1].price = 90071992547409.91;
+    const res = await post(url, order);
+    assert.equal(res.status, 201);
+    const got = await fetch(`${url}/${(await res.json()).id}`);
+    assert.equal(got.status, 200);
+    assert.deepEqual((await got.json()).lines.map((l) => l.price), [2.5, 90071992547409.91]);
+  } finally { await stop(); }
+});
