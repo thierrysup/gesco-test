@@ -159,3 +159,38 @@ test('R3: unknown id gives 404 and DELETE gives 405 with Allow: GET', async () =
     assert.equal((await fetch(`${base}/models/${m.id}`)).status, 200);
   } finally { await stop(); }
 });
+
+// PRIX-MAX-2: a price whose cents are not a safe integer is refused on write.
+// 90071992547409.92 is the smallest unsafe price (2^53 cents), 90071992547409.91 the
+// largest safe one (Number.MAX_SAFE_INTEGER cents). Keep them literal.
+const TOO_LARGE = [1000000000000000, 90071992547409.92];
+const TOO_LARGE_ERROR = 'price is too large: its value in cents must be a safe integer';
+
+test('PRIX-MAX-2 R1: POST /models refuses a too-large price with 400 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    for (const model of [soldModel, refModel]) {
+      for (const price of TOO_LARGE) {
+        const res = await post(url, { ...model, price });
+        assert.equal(res.status, 400, `sold ${model.sold}, price ${price}`);
+        assert.deepEqual(await res.json(), { error: TOO_LARGE_ERROR });
+        assert.deepEqual(rows(dbPath, 'SELECT id FROM models'), []);
+      }
+    }
+  } finally { await stop(); }
+});
+
+test('PRIX-MAX-2 R4: POST /models accepts the largest safe price and GET returns it', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const res = await post(url, { ...soldModel, price: 90071992547409.91 });
+    assert.equal(res.status, 201);
+    const { id } = await res.json();
+    assert.equal(rows(dbPath)[0].price_cents, Number.MAX_SAFE_INTEGER);
+    const got = await fetch(`${base}/models/${id}`);
+    assert.equal(got.status, 200);
+    assert.equal((await got.json()).price, 90071992547409.91);
+  } finally { await stop(); }
+});
