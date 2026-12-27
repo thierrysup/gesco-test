@@ -300,6 +300,11 @@ function createServer({ dbPath }) {
   const suppliers = require('./suppliers.js').mount(db);
   const purchaseOrders = require('./purchase-orders.js').mount(db);
   const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
+  const partSheet = require('./part-sheet.js').mount({
+    lookupPart: (req, send) => lookup(req, prices.wrapLookupSend(send)),
+    listModels: partModels.list,
+    listEquivalents: partEquivalents.list,
+  });
 
   // POST /equivalences (exact URL).
   async function handleEquivalences(req, send) {
@@ -361,6 +366,7 @@ function createServer({ dbPath }) {
     if (req.url === '/equivalences') return handleEquivalences(req, send);
     if (partEquivalents.handle(req, send)) return;
     if (prices.handle(req, send)) return;
+    if (partSheet.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
