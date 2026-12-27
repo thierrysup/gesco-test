@@ -165,7 +165,12 @@ function mount(db) {
     };
   }
 
-  return { handle, wrapLookupSend };
+  // Price in force today, in cents.
+  function priceToday(partId, creationCents) {
+    return priceAt(partId, creationCents, today());
+  }
+
+  return { handle, wrapLookupSend, priceToday };
 }
 
 module.exports = { mount };
