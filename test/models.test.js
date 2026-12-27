@@ -194,3 +194,67 @@ test('PRIX-MAX-2 R4: POST /models accepts the largest safe price and GET returns
     assert.equal((await got.json()).price, 90071992547409.91);
   } finally { await stop(); }
 });
+
+// ENTIERS-MAX: an integer above Number.MAX_SAFE_INTEGER is refused on write, because
+// node:sqlite throws when it reads one back. 9007199254740992 is the smallest refused
+// value, 9007199254740991 the largest accepted one. Keep them literal.
+const TOO_LARGE_INTEGERS = [9007199254740992, 100000000000000000];
+// A stored too-large value stops the server on the next read: the timeouts make the
+// test fail instead of hanging.
+const postInTime = (url, body) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(2000),
+  });
+const getInTime = (url) => fetch(url, { signal: AbortSignal.timeout(2000) });
+
+for (const field of ['displacement', 'warrantyMonths']) {
+  test(`ENTIERS-MAX R3: POST /models refuses a too-large ${field}, sold or not, stores nothing and still answers`, async () => {
+    const dbPath = tmpDb();
+    const { url, stop } = await start(dbPath);
+    try {
+      for (const model of [soldModel, refModel]) {
+        for (const value of TOO_LARGE_INTEGERS) {
+          const res = await postInTime(url, { ...model, [field]: value });
+          assert.equal(res.status, 400, `sold ${model.sold}, ${field} ${value}`);
+          assert.deepEqual(await res.json(), {
+            error: `${field} is too large: it must be at most 9007199254740991`,
+          });
+          // Not SELECT *: it would throw on a stored too-large value.
+          assert.deepEqual(rows(dbPath, 'SELECT id FROM models'), []);
+        }
+      }
+      const next = await postInTime(url, soldModel);
+      assert.equal(next.status, 201);
+      assert.equal((await getInTime(`${url}/${(await next.json()).id}`)).status, 200);
+    } finally { await stop(); }
+  });
+
+  test(`ENTIERS-MAX R5: POST /models accepts ${field} 9007199254740991, sold or not, and GET returns it`, async () => {
+    const { url, stop } = await start(tmpDb());
+    try {
+      for (const model of [soldModel, refModel]) {
+        const res = await postInTime(url, { ...model, [field]: 9007199254740991 });
+        assert.equal(res.status, 201, `sold ${model.sold}`);
+        const got = await getInTime(`${url}/${(await res.json()).id}`);
+        assert.equal(got.status, 200);
+        assert.equal((await got.json())[field], 9007199254740991);
+      }
+    } finally { await stop(); }
+  });
+
+  test(`ENTIERS-MAX R7: other invalid ${field} values keep their message`, async () => {
+    const dbPath = tmpDb();
+    const { url, stop } = await start(dbPath);
+    try {
+      for (const value of [0, -1, 1.5, 'abc', -100000000000000000]) {
+        const res = await postInTime(url, { ...soldModel, [field]: value });
+        assert.equal(res.status, 400, `${field} ${value}`);
+        assert.deepEqual(await res.json(), { error: `${field} must be an integer > 0` });
+      }
+      assert.deepEqual(rows(dbPath, 'SELECT id FROM models'), []);
+    } finally { await stop(); }
+  });
+}

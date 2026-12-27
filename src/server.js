@@ -40,6 +40,9 @@ function validateModel(body) {
   if (!Number.isInteger(displacement) || displacement <= 0) {
     return { error: 'displacement must be an integer > 0' };
   }
+  if (!Number.isSafeInteger(displacement)) {
+    return { error: 'displacement is too large: it must be at most 9007199254740991' };
+  }
   if (!isText(type)) return { error: 'type is required (non-empty text)' };
   if (typeof sold !== 'boolean') return { error: 'sold is required (true or false)' };
   let outColors = null;
@@ -66,6 +69,9 @@ function validateModel(body) {
   if (sold || warrantyMonths !== undefined) {
     if (!Number.isInteger(warrantyMonths) || warrantyMonths <= 0) {
       return { error: 'warrantyMonths must be an integer > 0' };
+    }
+    if (!Number.isSafeInteger(warrantyMonths)) {
+      return { error: 'warrantyMonths is too large: it must be at most 9007199254740991' };
     }
     warranty = warrantyMonths;
   }

@@ -68,6 +68,9 @@ function validateOrder(body) {
     if (!Number.isInteger(l.quantity) || l.quantity <= 0) {
       return { error: `${at}.quantity must be an integer > 0` };
     }
+    if (!Number.isSafeInteger(l.quantity)) {
+      return { error: `${at}.quantity is too large: it must be at most 9007199254740991` };
+    }
     line.quantity = l.quantity;
     const { cents, error } = toCents(l.price);
     if (error) return { error: `${at}.${error}` };
