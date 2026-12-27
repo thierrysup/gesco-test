@@ -77,6 +77,32 @@ function validateOrder(body) {
   return { order: { supplierId, currency: currency === undefined ? null : currency, lines: out } };
 }
 
+// No DB call here: whether a line belongs to the order is checked by the handler.
+function validateReceipt(body) {
+  if (!isObject(body)) return { error: 'body must be a JSON object with lines' };
+  if (!Array.isArray(body.lines) || body.lines.length === 0) {
+    return { error: 'a receipt needs at least one line' };
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < body.lines.length; i++) {
+    const l = body.lines[i];
+    const at = `lines[${i}]`;
+    if (!isObject(l)) return { error: `${at} must be an object` };
+    const { lineId, quantity } = l;
+    if (!Number.isInteger(lineId) || lineId < 1) {
+      return { error: `${at}.lineId must be an integer >= 1` };
+    }
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      return { error: `${at}.quantity must be an integer > 0` };
+    }
+    if (seen.has(lineId)) return { error: `${at}.lineId ${lineId} is cited twice` };
+    seen.add(lineId);
+    out.push({ lineId, quantity });
+  }
+  return { lines: out };
+}
+
 // Reads the whole request body and parses it as JSON (same as server.js).
 function readJson(req) {
   return new Promise((resolve) => {
@@ -150,7 +176,7 @@ function mount(db) {
   // could change the order in between (e.g. send and cancel at the same time).
   // `changes` tells the handler the result: 1 = the transition was done,
   // 0 = the rule refused it (or the order does not exist).
-  const [, SENT, CANCELLED] = STATUSES;
+  const [, SENT, CANCELLED, PARTIAL, RECEIVED] = STATUSES;
 
   // Send: BROUILLON -> ENVOYÉE. `status = 'BROUILLON'` makes a second send,
   // or a send after cancel, change nothing (0 rows), hence the 409.
@@ -158,13 +184,14 @@ function mount(db) {
     WHERE id = ? AND status = 'BROUILLON'`);
 
   // Cancel: BROUILLON or ENVOYÉE -> ANNULÉE, only while nothing is received.
-  // - `status IN (...)`: an order already cancelled (or received, US-08) is not
-  //   cancelled again.
+  // - `status IN (...)`: an order already cancelled, or moved to a receipt status
+  //   by the receive route, is refused.
   // - the sub-query adds up received_quantity over the order's lines
   //   (`purchase_orders.id` is the row being updated); COALESCE turns the SUM of
-  //   no line (NULL) into 0. The guard is on the quantities, not on the status,
-  //   so it stays right when US-08 starts writing received_quantity: a received
-  //   order can never be cancelled, whatever its status.
+  //   no line (NULL) into 0. The receive route writes received_quantity and the
+  //   status together, so the status already refuses a received order. This guard
+  //   is on the quantities: it also covers a BROUILLON or ENVOYÉE order that holds
+  //   received quantities, so such an order is never cancelled, whatever its status.
   const cancelStmt = db.prepare(`UPDATE purchase_orders SET status = '${CANCELLED}'
     WHERE id = ? AND status IN ('BROUILLON', '${SENT}')
     AND (SELECT COALESCE(SUM(received_quantity), 0) FROM purchase_order_lines
@@ -174,6 +201,17 @@ function mount(db) {
   // (received quantities rather than a wrong status). It decides nothing.
   const receivedStmt = db.prepare(`SELECT COALESCE(SUM(received_quantity), 0) AS n
     FROM purchase_order_lines WHERE order_id = ?`);
+
+  // Receive: several lines and the order change together, so these run inside the
+  // transaction of receive(), after its checks. countIncomplete looks at all the
+  // lines of the order, not only at those the receipt names.
+  const receiveStmts = {
+    addToLine: db.prepare(`UPDATE purchase_order_lines SET received_quantity = received_quantity + ?
+      WHERE id = ? AND order_id = ?`),
+    countIncomplete: db.prepare(`SELECT COUNT(*) AS n FROM purchase_order_lines
+      WHERE order_id = ? AND received_quantity < quantity`),
+    setStatus: db.prepare('UPDATE purchase_orders SET status = ? WHERE id = ?'),
+  };
 
   function readOrder(id) {
     const order = selectOrderStmt.get(id);
@@ -251,6 +289,71 @@ function mount(db) {
     send(409, { error: `cannot ${action} a purchase order in status ${current.status}` });
   }
 
+  // Says why a receipt is refused, as { status, error }, or returns null. Each rule
+  // is checked over all lines before the next, so the answer does not depend on
+  // the order of the lines.
+  function receiptRefusal(order, body, receipt) {
+    const error = body.error || receipt.error;
+    if (error) return { status: 400, error };
+    const byId = new Map(order.lines.map((l) => [l.id, l]));
+    for (const { lineId } of receipt.lines) {
+      if (!byId.has(lineId)) {
+        return { status: 400, error: `line ${lineId} is not a line of purchase order ${order.id}` };
+      }
+    }
+    if (![SENT, PARTIAL].includes(order.status)) {
+      return { status: 409, error: `cannot receive a purchase order in status ${order.status}` };
+    }
+    for (const [i, { lineId, quantity }] of receipt.lines.entries()) {
+      const { remaining } = byId.get(lineId);
+      if (quantity > remaining) {
+        return {
+          status: 409,
+          error: `lines[${i}].quantity exceeds the remaining quantity ${remaining} of line ${lineId}`,
+        };
+      }
+    }
+    return null;
+  }
+
+  async function receive(req, send, seg) {
+    if (req.method !== 'POST') {
+      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+    }
+    // The only await: all requests share one connection, so another request could
+    // run inside the transaction if anything were awaited between BEGIN and its end.
+    const body = await readJson(req);
+    const notFound = { error: `purchase order ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    const id = Number(seg);
+    const receipt = body.error ? {} : validateReceipt(body.value);
+    let refusal;
+    let received;
+    try {
+      // IMMEDIATE takes the write lock before the read: no other process can change
+      // the remaining quantities between the checks and the updates.
+      db.exec('BEGIN IMMEDIATE');
+      const order = readOrder(id);
+      refusal = order ? receiptRefusal(order, body, receipt) : { status: 404, ...notFound };
+      if (refusal) {
+        db.exec('ROLLBACK');
+      } else {
+        for (const l of receipt.lines) receiveStmts.addToLine.run(l.quantity, l.lineId, id);
+        const incomplete = Number(receiveStmts.countIncomplete.get(id).n);
+        receiveStmts.setStatus.run(incomplete === 0 ? RECEIVED : PARTIAL, id);
+        // Read before COMMIT: a failed read then rolls back, and a 500 never
+        // follows a stored receipt.
+        received = readOrder(id);
+        db.exec('COMMIT');
+      }
+    } catch {
+      try { db.exec('ROLLBACK'); } catch {}
+      return send(500, { error: 'could not store the receipt' });
+    }
+    if (refusal) return send(refusal.status, { error: refusal.error });
+    send(200, received);
+  }
+
   // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/purchase-orders') {
@@ -265,6 +368,10 @@ function mount(db) {
     if (!m) return false;
     if (m[2] === '/send' || m[2] === '/cancel') {
       transition(req, send, m[1], m[2].slice(1));
+      return true;
+    }
+    if (m[2] === '/receive') {
+      receive(req, send, m[1]);
       return true;
     }
     if (m[2] !== undefined) {
