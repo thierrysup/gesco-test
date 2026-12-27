@@ -298,6 +298,7 @@ function createServer({ dbPath }) {
   const insertEquivStmt = db.prepare('INSERT INTO part_equivalences(part_a_id, part_b_id) VALUES (?, ?)');
   const suppliers = require('./suppliers.js').mount(db);
   const purchaseOrders = require('./purchase-orders.js').mount(db);
+  const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
 
   // POST /equivalences (exact URL).
   async function handleEquivalences(req, send) {
@@ -356,6 +357,7 @@ function createServer({ dbPath }) {
     if (req.url === '/compatibilities') return handleCompatibilities(req, send);
     if (purchaseOrders.handle(req, send)) return;
     if (req.url === '/equivalences') return handleEquivalences(req, send);
+    if (partEquivalents.handle(req, send)) return;
     if (prices.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
