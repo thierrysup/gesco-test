@@ -324,7 +324,7 @@ test('R6: cancel gives 409 when a line has a received quantity', async () => {
   } finally { await stop(); }
 });
 
-test('R6: PARTIELLEMENT_REÇUE and REÇUE pass the CHECK but no route reaches or leaves them', async () => {
+test('R6: PARTIELLEMENT_REÇUE and REÇUE pass the CHECK and neither send nor cancel leaves them', async () => {
   const dbPath = tmpDb();
   const { base, url, stop } = await start(dbPath);
   try {
@@ -352,6 +352,234 @@ test('R6: transitions on unknown ids give 404, wrong methods give 405', async ()
       assert.equal(res.headers.get('allow'), 'POST');
     }
     assert.equal((await fetch(`${url}/${id}/other`, { method: 'POST' })).status, 404);
+  } finally { await stop(); }
+});
+
+// RECEPTION: POST /purchase-orders/:id/receive. A missing route also answers 404,
+// so every refusal asserts its exact message, not only its status.
+async function receive(url, id, body, status, error, raw) {
+  const res = await fetch(`${url}/${id}/receive`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: raw ? body : JSON.stringify(body),
+    signal: AbortSignal.timeout(2000),
+  });
+  const b = await res.json();
+  const label = `receive ${id} ${raw ? body : JSON.stringify(body)}: ${JSON.stringify(b)}`;
+  assert.equal(res.status, status, label);
+  if (error !== undefined) assert.deepEqual(b, { error }, label);
+  return b;
+}
+async function getOrder(url, id) {
+  const res = await fetch(`${url}/${id}`);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+// A sent order with a line of 10 and a line of 2. f comes from one fixtures() call per server.
+async function sentOrder(url, f) {
+  const res = await post(url, goodOrder(f));
+  assert.equal(res.status, 201);
+  return act(url, (await res.json()).id, 'send', 200);
+}
+const lines = (...pairs) => ({ lines: pairs.map(([lineId, quantity]) => ({ lineId, quantity })) });
+
+test('RECEPTION R1: two receipts of one line add up and the 200 body equals the next GET', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    for (const [quantity, received, remaining] of [[4, 4, 6], [6, 10, 0]]) {
+      const b = await receive(url, o.id, lines([o.lines[0].id, quantity]), 200);
+      assert.equal(b.lines[0].receivedQuantity, received);
+      assert.equal(b.lines[0].remaining, remaining);
+      assert.deepEqual(b.lines[1], o.lines[1]);
+      assert.deepEqual(await getOrder(url, o.id), b);
+    }
+  } finally { await stop(); }
+});
+
+test('RECEPTION R2: a line left out keeps the order PARTIELLEMENT_REÇUE until it is received', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    assert.equal((await receive(url, o.id, lines([o.lines[0].id, 10]), 200)).status, 'PARTIELLEMENT_REÇUE');
+    assert.equal(statusOf(dbPath, o.id), 'PARTIELLEMENT_REÇUE');
+    assert.equal((await receive(url, o.id, lines([o.lines[1].id, 2]), 200)).status, 'REÇUE');
+    assert.equal(statusOf(dbPath, o.id), 'REÇUE');
+  } finally { await stop(); }
+});
+
+test('RECEPTION R2: one receipt of every whole line gives REÇUE', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    const b = await receive(url, o.id, lines([o.lines[0].id, 10], [o.lines[1].id, 2]), 200);
+    assert.equal(b.status, 'REÇUE');
+    assert.deepEqual(b.lines.map((l) => l.remaining), [0, 0]);
+  } finally { await stop(); }
+});
+
+test('RECEPTION R3: BROUILLON, ANNULÉE and REÇUE refuse a receipt with 409 and do not change', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const draft = await (await post(url, goodOrder(f))).json();
+    const cancelled = await sentOrder(url, f);
+    await act(url, cancelled.id, 'cancel', 200);
+    const complete = await sentOrder(url, f);
+    await receive(url, complete.id, lines([complete.lines[0].id, 10], [complete.lines[1].id, 2]), 200);
+    for (const [o, status] of [[draft, 'BROUILLON'], [cancelled, 'ANNULÉE'], [complete, 'REÇUE']]) {
+      const before = await getOrder(url, o.id);
+      assert.equal(before.status, status);
+      await receive(url, o.id, lines([o.lines[0].id, 1]), 409, `cannot receive a purchase order in status ${status}`);
+      assert.deepEqual(await getOrder(url, o.id), before);
+    }
+  } finally { await stop(); }
+});
+
+test('RECEPTION R4: the remainder + 1 gives 409, exactly the remainder gives 200', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    const line = o.lines[0].id;
+    const before = await receive(url, o.id, lines([line, 4]), 200);
+    await receive(url, o.id, lines([line, 7]), 409, `lines[0].quantity exceeds the remaining quantity 6 of line ${line}`);
+    assert.deepEqual(await getOrder(url, o.id), before);
+    assert.equal((await receive(url, o.id, lines([line, 6]), 200)).lines[0].remaining, 0);
+  } finally { await stop(); }
+});
+
+test('RECEPTION R5: bad bodies give 400 with their message and change nothing', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const o = await sentOrder(url, f);
+    const other = await sentOrder(url, f);
+    const line = o.lines[0].id;
+    const foreign = other.lines[0].id;
+    const NO_LINES = 'a receipt needs at least one line';
+    const BAD_QUANTITY = 'lines[0].quantity must be an integer > 0';
+    const BAD_LINE_ID = 'lines[0].lineId must be an integer >= 1';
+    const cases = [
+      [[], 'body must be a JSON object with lines'],
+      [null, 'body must be a JSON object with lines'],
+      [{}, NO_LINES],
+      [{ lines: 'x' }, NO_LINES],
+      [{ lines: [] }, NO_LINES],
+      [{ lines: [3] }, 'lines[0] must be an object'],
+      [{ lines: [{ lineId: line }] }, BAD_QUANTITY],
+      [lines([line, 0]), BAD_QUANTITY],
+      [lines([line, -1]), BAD_QUANTITY],
+      [lines([line, 1.5]), BAD_QUANTITY],
+      [lines([line, '2']), BAD_QUANTITY],
+      [{ lines: [{ quantity: 1 }] }, BAD_LINE_ID],
+      [lines([0, 1]), BAD_LINE_ID],
+      [lines([1.5, 1]), BAD_LINE_ID],
+      [lines([String(line), 1]), BAD_LINE_ID],
+      [lines([foreign, 1]), `line ${foreign} is not a line of purchase order ${o.id}`],
+      // 1 + 1 fits the remainder: only the duplicate explains the refusal.
+      [lines([line, 1], [line, 1]), `lines[1].lineId ${line} is cited twice`],
+    ];
+    for (const [body, error] of cases) {
+      await receive(url, o.id, body, 400, error);
+      assert.deepEqual(await getOrder(url, o.id), o);
+    }
+    await receive(url, o.id, '{not json', 400, 'body is not valid JSON', true);
+    assert.deepEqual(await getOrder(url, o.id), o);
+    assert.deepEqual(await getOrder(url, other.id), other);
+  } finally { await stop(); }
+});
+
+test('RECEPTION R5: an unknown order gives 404, even with a bad body', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    await receive(url, '999', lines([1, 1]), 404, 'purchase order 999 not found');
+    await receive(url, '999', {}, 404, 'purchase order 999 not found');
+    await receive(url, '999', '{not json', 404, 'purchase order 999 not found', true);
+    await receive(url, 'abc', lines([1, 1]), 404, 'purchase order abc not found');
+  } finally { await stop(); }
+});
+
+test('RECEPTION R5: GET on the receive route gives 405 with Allow: POST', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    const res = await fetch(`${url}/${o.id}/receive`);
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'POST');
+    assert.deepEqual(await res.json(), { error: 'method not allowed, use POST' });
+  } finally { await stop(); }
+});
+
+test('RECEPTION D4: a 400 wins over a 409, whatever the order of the lines', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const draft = await (await post(url, goodOrder(f))).json();
+    await receive(url, draft.id, lines([draft.lines[0].id, 0]), 400, 'lines[0].quantity must be an integer > 0');
+    const o = await sentOrder(url, f);
+    const foreign = draft.lines[0].id;
+    await receive(url, o.id, lines([o.lines[0].id, 11], [foreign, 1]), 400,
+      `line ${foreign} is not a line of purchase order ${o.id}`);
+  } finally { await stop(); }
+});
+
+// The valid line comes first: code that writes line by line would keep it.
+test('RECEPTION R6: a refused second line leaves the valid first line unchanged', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const o = await sentOrder(url, f);
+    const foreign = (await sentOrder(url, f)).lines[0].id;
+    const [first, second] = o.lines.map((l) => l.id);
+    const refusals = [
+      [[foreign, 1], 400, `line ${foreign} is not a line of purchase order ${o.id}`],
+      [[second, 3], 409, `lines[1].quantity exceeds the remaining quantity 2 of line ${second}`],
+    ];
+    let before = await getOrder(url, o.id);
+    for (const [refused, status, error] of refusals) {
+      await receive(url, o.id, lines([first, 1], refused), status, error);
+      assert.deepEqual(await getOrder(url, o.id), before);
+      const received = before.lines[0].receivedQuantity;
+      before = await receive(url, o.id, lines([first, 1]), 200);
+      assert.equal(before.lines[0].receivedQuantity, received + 1);
+    }
+  } finally { await stop(); }
+});
+
+// node:sqlite cannot read 10^18 as a number: reading the order throws. So the altered
+// order is never read by GET here, and its quantity is never selected.
+test('RECEPTION R6: an order that cannot be read gives 500 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const f = await fixtures(base);
+    const o = await sentOrder(url, f);
+    const other = await sentOrder(url, f);
+    const [first, second] = o.lines.map((l) => l.id);
+    exec(dbPath, `UPDATE purchase_order_lines SET quantity = 1000000000000000000 WHERE id = ${second}`);
+    await receive(url, o.id, lines([first, 1]), 500, 'could not store the receipt');
+    const row = all(dbPath, `SELECT received_quantity FROM purchase_order_lines WHERE id = ${first}`)[0];
+    assert.equal(Number(row.received_quantity), 0);
+    assert.equal(statusOf(dbPath, o.id), 'ENVOYÉE');
+    await receive(url, other.id, lines([other.lines[0].id, 1]), 200);
+  } finally { await stop(); }
+});
+
+// The trigger makes the status update fail once the line is written: only a
+// rollback puts the quantity back.
+test('RECEPTION R6: a failure after the line update rolls the quantity back', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const o = await sentOrder(url, await fixtures(base));
+    const body = lines([o.lines[0].id, 4]);
+    exec(dbPath, `CREATE TRIGGER fail_status BEFORE UPDATE OF status ON purchase_orders
+      BEGIN SELECT RAISE(ABORT, 'test failure'); END`);
+    await receive(url, o.id, body, 500, 'could not store the receipt');
+    assert.deepEqual(await getOrder(url, o.id), o);
+    exec(dbPath, 'DROP TRIGGER fail_status');
+    assert.equal((await receive(url, o.id, body, 200)).lines[0].receivedQuantity, 4);
   } finally { await stop(); }
 });
 
