@@ -55,6 +55,9 @@ function validateSupplier(body) {
   if (!Number.isInteger(leadTimeDays) || leadTimeDays < 0) {
     return { error: 'leadTimeDays must be an integer >= 0' };
   }
+  if (!Number.isSafeInteger(leadTimeDays)) {
+    return { error: 'leadTimeDays is too large: it must be at most 9007199254740991' };
+  }
   return {
     supplier: {
       name: name.trim(), country, currency, niu: outNiu, contacts: outContacts, leadTimeDays,

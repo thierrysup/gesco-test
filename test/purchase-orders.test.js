@@ -628,3 +628,70 @@ test('PRIX-MAX-2 R4: POST /purchase-orders accepts the largest safe price and GE
     assert.deepEqual((await got.json()).lines.map((l) => l.price), [2.5, 90071992547409.91]);
   } finally { await stop(); }
 });
+
+// ENTIERS-MAX: an integer above Number.MAX_SAFE_INTEGER is refused on write, because
+// node:sqlite throws when it reads one back. 9007199254740992 is the smallest refused
+// value, 9007199254740991 the largest accepted one. Keep them literal.
+const TOO_LARGE_INTEGERS = [9007199254740992, 100000000000000000];
+// Without the check, the order is stored and the POST is never answered: the timeout
+// makes the test fail instead of hanging.
+const postInTime = (url, body) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(2000),
+  });
+function orderWithQuantity(f, i, quantity) {
+  const order = goodOrder(f);
+  order.lines[i].quantity = quantity;
+  return order;
+}
+
+for (const i of [0, 1]) {
+  test(`ENTIERS-MAX R1: POST /purchase-orders refuses a too-large quantity on line ${i} only, stores nothing and still answers`, async () => {
+    const dbPath = tmpDb();
+    const { base, url, stop } = await start(dbPath);
+    try {
+      const f = await fixtures(base);
+      for (const quantity of TOO_LARGE_INTEGERS) {
+        const res = await postInTime(url, orderWithQuantity(f, i, quantity));
+        assert.equal(res.status, 400, `quantity ${quantity}`);
+        assert.deepEqual(await res.json(), {
+          error: `lines[${i}].quantity is too large: it must be at most 9007199254740991`,
+        });
+        assert.equal(countOrders(dbPath), 0);
+        assert.equal(countLines(dbPath), 0);
+      }
+      const next = await postInTime(url, goodOrder(f));
+      assert.equal(next.status, 201);
+      assert.equal((await getOrder(url, (await next.json()).id)).lines.length, 2);
+    } finally { await stop(); }
+  });
+}
+
+test('ENTIERS-MAX R5: POST /purchase-orders accepts quantity 9007199254740991 and GET returns it', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const res = await postInTime(url, orderWithQuantity(f, 1, 9007199254740991));
+    assert.equal(res.status, 201);
+    const got = await fetch(`${url}/${(await res.json()).id}`, { signal: AbortSignal.timeout(2000) });
+    assert.equal(got.status, 200);
+    assert.deepEqual((await got.json()).lines.map((l) => l.quantityOrdered), [10, 9007199254740991]);
+  } finally { await stop(); }
+});
+
+test('ENTIERS-MAX R7: other invalid quantities keep their message', async () => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const f = await fixtures(base);
+    for (const quantity of [0, -1, 1.5, 'abc', -100000000000000000]) {
+      const res = await postInTime(url, orderWithQuantity(f, 1, quantity));
+      assert.equal(res.status, 400, `quantity ${quantity}`);
+      assert.deepEqual(await res.json(), { error: 'lines[1].quantity must be an integer > 0' });
+    }
+    assert.equal(countOrders(dbPath), 0);
+  } finally { await stop(); }
+});

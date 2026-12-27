@@ -380,3 +380,60 @@ test('PRIX-MAX-2 R4: PUT /suppliers/:id/parts/:reference accepts the largest saf
     assert.deepEqual((await res.json()).map((p) => p.price), [90071992547409.91]);
   } finally { await stop(); }
 });
+
+// ENTIERS-MAX: an integer above Number.MAX_SAFE_INTEGER is refused on write, because
+// node:sqlite throws when it reads one back. 9007199254740992 is the smallest refused
+// value, 9007199254740991 the largest accepted one. Keep them literal.
+const TOO_LARGE_INTEGERS = [9007199254740992, 100000000000000000];
+// A stored too-large value stops the server on the next read: the timeouts make the
+// test fail instead of hanging.
+const postInTime = (url, body) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(2000),
+  });
+const getInTime = (url) => fetch(url, { signal: AbortSignal.timeout(2000) });
+
+test('ENTIERS-MAX R2: POST /suppliers refuses a too-large leadTimeDays, stores nothing and still answers', async () => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    for (const leadTimeDays of TOO_LARGE_INTEGERS) {
+      const res = await postInTime(url, { ...foreign, leadTimeDays });
+      assert.equal(res.status, 400, `leadTimeDays ${leadTimeDays}`);
+      assert.deepEqual(await res.json(), {
+        error: 'leadTimeDays is too large: it must be at most 9007199254740991',
+      });
+      assert.equal(count(dbPath), 0);
+    }
+    const next = await postInTime(url, foreign);
+    assert.equal(next.status, 201);
+    assert.equal((await getInTime(`${url}/${(await next.json()).id}`)).status, 200);
+  } finally { await stop(); }
+});
+
+test('ENTIERS-MAX R5: POST /suppliers accepts leadTimeDays 9007199254740991 and GET returns it', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const res = await postInTime(url, { ...foreign, leadTimeDays: 9007199254740991 });
+    assert.equal(res.status, 201);
+    const got = await getInTime(`${url}/${(await res.json()).id}`);
+    assert.equal(got.status, 200);
+    assert.equal((await got.json()).leadTimeDays, 9007199254740991);
+  } finally { await stop(); }
+});
+
+test('ENTIERS-MAX R7: other invalid leadTimeDays keep their message', async () => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    for (const leadTimeDays of [-1, 1.5, 'abc', -100000000000000000]) {
+      const res = await postInTime(url, { ...foreign, leadTimeDays });
+      assert.equal(res.status, 400, `leadTimeDays ${leadTimeDays}`);
+      assert.deepEqual(await res.json(), { error: 'leadTimeDays must be an integer >= 0' });
+    }
+    assert.equal(count(dbPath), 0);
+  } finally { await stop(); }
+});
