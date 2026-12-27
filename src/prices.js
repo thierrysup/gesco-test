@@ -75,7 +75,7 @@ function mount(db) {
   const partPriceStmt = db.prepare('SELECT price_cents FROM parts WHERE id = ?');
   const insertStmt = db.prepare(`INSERT INTO part_price_changes(part_id, old_price_cents, new_price_cents,
     effective_date, author) VALUES (?, ?, ?, ?, ?)`);
-  const listStmt = db.prepare(`SELECT id, old_price_cents, new_price_cents, effective_date, author
+  const listStmt = db.prepare(`SELECT id, new_price_cents, effective_date, author
     FROM part_price_changes WHERE part_id = ? ORDER BY effective_date, id`);
   const inForceStmt = db.prepare(`SELECT new_price_cents FROM part_price_changes
     WHERE part_id = ? AND effective_date <= ? ORDER BY effective_date DESC LIMIT 1`);
@@ -118,13 +118,20 @@ function mount(db) {
       if (!isDate(at)) return send(400, { error: 'at must be a date YYYY-MM-DD' });
       return send(200, { reference, at, price: priceAt(part.id, part.price_cents, at) / 100 });
     }
-    send(200, listStmt.all(part.id).map((r) => ({
-      id: Number(r.id),
-      oldPrice: Number(r.old_price_cents) / 100,
-      newPrice: Number(r.new_price_cents) / 100,
-      effectiveDate: r.effective_date,
-      author: r.author,
-    })));
+    // Each old price is the previous row's new price. old_price_cents only records
+    // what was known at entry and can be wrong after a late entry: not read here.
+    let previousCents = Number(part.price_cents);
+    send(200, listStmt.all(part.id).map((r) => {
+      const oldCents = previousCents;
+      previousCents = Number(r.new_price_cents);
+      return {
+        id: Number(r.id),
+        oldPrice: oldCents / 100,
+        newPrice: previousCents / 100,
+        effectiveDate: r.effective_date,
+        author: r.author,
+      };
+    }));
   }
 
   // Claims only /parts/:reference/prices[?query]; returns false for any other URL.

@@ -125,8 +125,8 @@ test('R2: GET /parts/:reference/prices lists the history ordered by effective da
     for (const r of list) assert.equal(typeof r.id, 'number');
     assert.deepEqual(list.map(({ id, ...r }) => r), [
       { oldPrice: 10, newPrice: 12.5, effectiveDate: '2026-03-01', author: 'alice' },
-      // Recorded when written: the price in force before 05-01 was then 10.
-      { oldPrice: 10, newPrice: 15, effectiveDate: '2026-05-01', author: 'bob' },
+      // The new price of the previous change by effective date, even entered later.
+      { oldPrice: 12.5, newPrice: 15, effectiveDate: '2026-05-01', author: 'bob' },
     ]);
     assert.equal((await fetch(`${base}/parts/NOPE/prices`)).status, 404);
   });
@@ -213,5 +213,115 @@ test('PRIX-MAX-2 R4: POST /parts/:reference/prices accepts the largest safe pric
     const at = await fetch(`${url}?at=2026-03-01`);
     assert.equal(at.status, 200);
     assert.equal((await at.json()).price, 90071992547409.91);
+  });
+});
+
+// HISTORIQUE-PRIX: in the history, each old price is the new price of the previous
+// change by effective date, whatever the order of entry; the first is the creation price.
+async function change(url, price, effectiveDate) {
+  const res = await post(url, { price, effectiveDate, author: 'gérant' });
+  assert.equal(res.status, 201);
+  return res.json();
+}
+async function history(url) {
+  const res = await fetch(url);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+test('HISTORIQUE-PRIX R1, R6: after a late change the history gives 10 then 11, and ?at= agrees', async () => {
+  await withPart(async ({ url }) => {
+    await change(url, 12, '2026-03-01');
+    await change(url, 11, '2026-02-01');
+    const list = await history(url);
+    assert.deepEqual(list.map((r) => r.oldPrice), [10, 11]);
+    assert.deepEqual(list.map((r) => r.newPrice), [11, 12]);
+    const at = await fetch(`${url}?at=2026-02-28`);
+    assert.equal(at.status, 200);
+    const { price } = await at.json();
+    assert.equal(price, 11);
+    assert.equal(list.find((r) => r.effectiveDate === '2026-03-01').oldPrice, price);
+  });
+});
+
+test('HISTORIQUE-PRIX R2: a change inserted between two others becomes the old price of the next one', async () => {
+  await withPart(async ({ url }) => {
+    await change(url, 11, '2026-02-01');
+    await change(url, 15, '2026-05-01');
+    await change(url, 12.5, '2026-03-01');
+    const list = await history(url);
+    assert.deepEqual(list.map((r) => r.newPrice), [11, 12.5, 15]);
+    assert.deepEqual(list.map((r) => r.oldPrice), [10, 11, 12.5]);
+  });
+});
+
+test('HISTORIQUE-PRIX R2: a change inserted before all others starts from the creation price', async () => {
+  await withPart(async ({ url }) => {
+    await change(url, 12, '2026-03-01');
+    await change(url, 15, '2026-05-01');
+    await change(url, 11, '2026-02-01');
+    const list = await history(url);
+    assert.deepEqual(list.map((r) => r.newPrice), [11, 12, 15]);
+    assert.deepEqual(list.map((r) => r.oldPrice), [10, 11, 12]);
+  });
+});
+
+test('HISTORIQUE-PRIX R3: a wrong old price already stored is read correctly after reopening', async () => {
+  const dbPath = tmpDb();
+  const first = await start(dbPath);
+  try {
+    const res = await post(`${first.base}/parts`, { reference: 'A-1', designation: 'Filtre à huile', price: 10 });
+    assert.equal(res.status, 201);
+    await change(`${first.base}/parts/A-1/prices`, 12, '2026-03-01');
+    await change(`${first.base}/parts/A-1/prices`, 15, '2026-05-01');
+  } finally { await first.stop(); }
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    const r = db.prepare('UPDATE part_price_changes SET old_price_cents = 9999').run();
+    assert.equal(Number(r.changes), 2);
+  } finally { db.close(); }
+
+  const second = await start(dbPath);
+  try {
+    const list = await history(`${second.base}/parts/A-1/prices`);
+    assert.deepEqual(list.map((r) => r.oldPrice), [10, 12]);
+  } finally { await second.stop(); }
+});
+
+// The three tests below are guards: they also pass without the change to the history read.
+test('HISTORIQUE-PRIX R4: a late change on one part leaves the history of another part identical', async () => {
+  await withPart(async ({ base, url }) => {
+    const res = await post(`${base}/parts`, { reference: 'B-2', designation: 'Bougie', price: 4.2 });
+    assert.equal(res.status, 201);
+    const other = `${base}/parts/B-2/prices`;
+    await change(other, 5, '2026-02-15');
+    await change(url, 12, '2026-03-01');
+    await change(other, 6, '2026-04-15');
+    const before = await history(other);
+    assert.deepEqual(before.map((r) => r.oldPrice), [4.2, 5]);
+    await change(url, 11, '2026-02-01');
+    assert.deepEqual(await history(other), before);
+  });
+});
+
+test('HISTORIQUE-PRIX R5: the 201 of a late change gives the old price just before its effective date', async () => {
+  await withPart(async ({ url }) => {
+    await change(url, 11, '2026-02-01');
+    await change(url, 15, '2026-05-01');
+    assert.equal((await change(url, 12.5, '2026-03-01')).oldPrice, 11);
+  });
+});
+
+test('HISTORIQUE-PRIX R7: history items keep their fields in the same order', async () => {
+  await withPart(async ({ url }) => {
+    await change(url, 12, '2026-03-01');
+    await change(url, 15, '2026-05-01');
+    const list = await history(url);
+    assert.equal(list.length, 2);
+    // deepEqual on the items would ignore the order of the keys.
+    for (const r of list) {
+      assert.deepEqual(Object.keys(r), ['id', 'oldPrice', 'newPrice', 'effectiveDate', 'author']);
+    }
   });
 });
