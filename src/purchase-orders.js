@@ -1,7 +1,9 @@
 'use strict';
-// US-07: purchase orders. Mounted by server.js (D2): mount(db) creates the tables
-// and returns { handle }, where handle(req, send) claims only /purchase-orders
+// US-07: purchase orders. Mounted by server.js (D2): mount(db, recordReceipt) creates
+// the tables and returns { handle }, where handle(req, send) claims only /purchase-orders
 // and /purchase-orders/... and returns true when it answered.
+// recordReceipt(orderId, lines) stores the stock movements of a receipt (stock.js). It
+// runs inside the transaction of the receipt: it must be synchronous, and throw on failure.
 
 // Status names as in the request (D5), stored as UTF-8. One list for the CHECK.
 const STATUSES = ['BROUILLON', 'ENVOYÉE', 'ANNULÉE', 'PARTIELLEMENT_REÇUE', 'REÇUE'];
@@ -141,7 +143,7 @@ function toOrderJson(order, lines) {
   };
 }
 
-function mount(db) {
+function mount(db, recordReceipt) {
   const statusList = STATUSES.map((s) => `'${s}'`).join(',');
   db.exec(`CREATE TABLE IF NOT EXISTS purchase_orders(
     id INTEGER PRIMARY KEY,
@@ -342,6 +344,7 @@ function mount(db) {
         db.exec('ROLLBACK');
       } else {
         for (const l of receipt.lines) receiveStmts.addToLine.run(l.quantity, l.lineId, id);
+        recordReceipt(id, receipt.lines);
         const incomplete = Number(receiveStmts.countIncomplete.get(id).n);
         receiveStmts.setStatus.run(incomplete === 0 ? RECEIVED : PARTIAL, id);
         // Read before COMMIT: a failed read then rolls back, and a 500 never
