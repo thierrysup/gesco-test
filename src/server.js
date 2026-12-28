@@ -304,7 +304,11 @@ function createServer({ dbPath }) {
 
   const insertEquivStmt = db.prepare('INSERT INTO part_equivalences(part_a_id, part_b_id) VALUES (?, ?)');
   const suppliers = require('./suppliers.js').mount(db);
-  const purchaseOrders = require('./purchase-orders.js').mount(db);
+  // stock is mounted after purchase orders, whose tables it reads, so the arrow
+  // function reads it only when a receipt is stored.
+  const purchaseOrders = require('./purchase-orders.js')
+    .mount(db, (orderId, lines) => stock.recordReceipt(orderId, lines));
+  const stock = require('./stock.js').mount(db, lookup);
   const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
   const partSheet = require('./part-sheet.js').mount({
     lookupPart: (req, send) => lookup(req, prices.wrapLookupSend(send)),
@@ -373,6 +377,7 @@ function createServer({ dbPath }) {
     if (partEquivalents.handle(req, send)) return;
     if (prices.handle(req, send)) return;
     if (partSheet.handle(req, send)) return;
+    if (stock.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
