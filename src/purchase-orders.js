@@ -1,7 +1,8 @@
 'use strict';
 // US-07: purchase orders. Mounted by server.js (D2): mount(db, recordReceipt) creates
-// the tables and returns { handle }, where handle(req, send) claims only /purchase-orders
-// and /purchase-orders/... and returns true when it answered.
+// the tables and returns { handle, remainingByPart }, where handle(req, send) claims only
+// /purchase-orders and /purchase-orders/... and returns true when it answered, and
+// remainingByPart() gives what is still to be received of each part (reorder.js).
 // recordReceipt(orderId, lines) stores the stock movements of a receipt (stock.js). It
 // runs inside the transaction of the receipt: it must be synchronous, and throw on failure.
 
@@ -218,6 +219,24 @@ function mount(db, recordReceipt) {
     setStatus: db.prepare('UPDATE purchase_orders SET status = ? WHERE id = ?'),
   };
 
+  // Model lines have no part. Not summed in SQL: a SUM of large quantities can overflow.
+  const openLinesStmt = db.prepare(`SELECT l.part_id, l.quantity, l.received_quantity
+    FROM purchase_order_lines l JOIN purchase_orders o ON o.id = l.order_id
+    WHERE o.status IN ('${SENT}', '${PARTIAL}') AND l.part_id IS NOT NULL`);
+
+  // Ordered minus received over the orders sent and not fully received, as a Map from
+  // part id to BigInt. A part with no such order is absent. Synchronous, and throws on
+  // failure: the caller may run it inside its transaction.
+  function remainingByPart() {
+    const remaining = new Map();
+    for (const l of openLinesStmt.all()) {
+      const partId = Number(l.part_id);
+      const left = BigInt(l.quantity) - BigInt(l.received_quantity);
+      remaining.set(partId, (remaining.get(partId) ?? 0n) + left);
+    }
+    return remaining;
+  }
+
   function readOrder(id) {
     const order = selectOrderStmt.get(id);
     if (!order) return null;
@@ -388,7 +407,7 @@ function mount(db, recordReceipt) {
     return true;
   }
 
-  return { handle };
+  return { handle, remainingByPart };
 }
 
 module.exports = { mount };
