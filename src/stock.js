@@ -1,37 +1,98 @@
 'use strict';
 // Stock of a part: the movements that explain it, and GET /parts/:reference/stock.
 // The stock is never stored: it is always the sum of the movements.
+// Also creates stock_adjustments, which the movements reference (stock-adjustments.js).
 
 const ROUTE = /^\/parts\/([^/?#]+)\/stock(\?.*)?$/;
+
+// Two shapes only: a receipt has its order and its line, an adjustment has its
+// adjustment. The explicit IS NULL tests matter: SQLite accepts a CHECK that gives NULL.
+// recorded_at is null when the date of the receipt was not kept.
+function createMovements(db, table) {
+  db.exec(`CREATE TABLE ${table}(
+    id INTEGER PRIMARY KEY,
+    part_id INTEGER NOT NULL REFERENCES parts(id),
+    type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    order_id INTEGER REFERENCES purchase_orders(id),
+    line_id INTEGER REFERENCES purchase_order_lines(id),
+    recorded_at TEXT,
+    adjustment_id INTEGER UNIQUE REFERENCES stock_adjustments(id),
+    CHECK((type = 'RECEPTION' AND quantity > 0
+        AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL)
+      OR (type = 'AJUSTEMENT' AND quantity <> 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL)))`);
+}
+
+// Creates the tables, and rebuilds once a stock_movements table made before the
+// adjustments: SQLite cannot relax its constraints in place. All in one transaction:
+// an error leaves the old table as it was, and is not caught by the caller, so the
+// server does not start.
+function prepareSchema(db) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // First, because stock_movements references it and foreign keys are enforced.
+    db.exec(`CREATE TABLE IF NOT EXISTS stock_adjustments(
+      id INTEGER PRIMARY KEY,
+      part_id INTEGER NOT NULL REFERENCES parts(id),
+      quantity INTEGER NOT NULL CHECK(quantity <> 0),
+      reason TEXT NOT NULL,
+      comment TEXT NOT NULL,
+      author TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('EN_ATTENTE', 'VALIDE', 'REFUSE')),
+      created_at TEXT NOT NULL,
+      decided_by TEXT,
+      decided_at TEXT,
+      CHECK((status = 'EN_ATTENTE' AND decided_by IS NULL AND decided_at IS NULL)
+        OR (status <> 'EN_ATTENTE' AND decided_by IS NOT NULL AND decided_at IS NOT NULL)))`);
+    db.exec('CREATE INDEX IF NOT EXISTS stock_adjustments_part ON stock_adjustments(part_id)');
+    const columns = db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name);
+    if (columns.length === 0) {
+      createMovements(db, 'stock_movements');
+    } else if (!columns.includes('adjustment_id')) {
+      createMovements(db, 'rebuilt_movements');
+      // The ids are copied: they are the order in which the movements were stored.
+      db.exec(`INSERT INTO rebuilt_movements(id, part_id, type, quantity, order_id, line_id, recorded_at)
+        SELECT id, part_id, type, quantity, order_id, line_id, recorded_at FROM stock_movements ORDER BY id`);
+      // Also drops its index and its triggers, created again below.
+      db.exec('DROP TABLE stock_movements');
+      db.exec('ALTER TABLE rebuilt_movements RENAME TO stock_movements');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS stock_movements_part ON stock_movements(part_id)');
+    db.exec(`CREATE TRIGGER IF NOT EXISTS stock_movements_no_update BEFORE UPDATE ON stock_movements
+      BEGIN SELECT RAISE(ABORT, 'a stock movement is never changed'); END`);
+    db.exec(`CREATE TRIGGER IF NOT EXISTS stock_movements_no_delete BEFORE DELETE ON stock_movements
+      BEGIN SELECT RAISE(ABORT, 'a stock movement is never deleted'); END`);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
+
+// Exact above 2^53, where Numbers are rounded. Added up here, not with an SQL SUM,
+// which can overflow.
+function exactSum(rows) {
+  return rows.reduce((sum, r) => sum + BigInt(r.quantity), 0n);
+}
 
 // lookup is server.js's GET /parts/:reference: it owns the 405, 400 and 404
 // answers. Reads purchase_order_lines: server.js mounts this module after
 // purchase-orders.js, which creates that table.
 function mount(db, lookup) {
-  // recorded_at is null when the date of the receipt was not kept.
-  db.exec(`CREATE TABLE IF NOT EXISTS stock_movements(
-    id INTEGER PRIMARY KEY,
-    part_id INTEGER NOT NULL REFERENCES parts(id),
-    type TEXT NOT NULL,
-    quantity INTEGER NOT NULL CHECK(quantity > 0),
-    order_id INTEGER NOT NULL REFERENCES purchase_orders(id),
-    line_id INTEGER NOT NULL REFERENCES purchase_order_lines(id),
-    recorded_at TEXT)`);
-  db.exec('CREATE INDEX IF NOT EXISTS stock_movements_part ON stock_movements(part_id)');
-  db.exec(`CREATE TRIGGER IF NOT EXISTS stock_movements_no_update BEFORE UPDATE ON stock_movements
-    BEGIN SELECT RAISE(ABORT, 'a stock movement is never changed'); END`);
-  db.exec(`CREATE TRIGGER IF NOT EXISTS stock_movements_no_delete BEFORE DELETE ON stock_movements
-    BEGIN SELECT RAISE(ABORT, 'a stock movement is never deleted'); END`);
+  prepareSchema(db);
 
   // Counts the quantities received without a movement, by a version that did not
   // record them. Runs at every start: it adds only what a line's movements do not
   // explain yet, so it needs no marker, never counts twice, and also repairs the
   // receipts stored by an old version after a rollback. An error is not caught:
-  // the server must not start with a wrong stock.
+  // the server must not start with a wrong stock. The adjustments have no line: left
+  // in, they would form one group whose SUM could overflow and stop the start.
   db.exec(`INSERT INTO stock_movements(part_id, type, quantity, order_id, line_id, recorded_at)
     SELECT l.part_id, 'RECEPTION', l.received_quantity - COALESCE(m.n, 0), l.order_id, l.id, NULL
     FROM purchase_order_lines l
-    LEFT JOIN (SELECT line_id, SUM(quantity) AS n FROM stock_movements GROUP BY line_id) m
+    LEFT JOIN (SELECT line_id, SUM(quantity) AS n FROM stock_movements
+      WHERE line_id IS NOT NULL GROUP BY line_id) m
       ON m.line_id = l.id
     WHERE l.part_id IS NOT NULL AND l.received_quantity > COALESCE(m.n, 0)
     ORDER BY l.id`);
@@ -40,7 +101,11 @@ function mount(db, lookup) {
   const recordStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, order_id, line_id, recorded_at)
     SELECT part_id, 'RECEPTION', ?, order_id, id, ? FROM purchase_order_lines
     WHERE id = ? AND order_id = ? AND part_id IS NOT NULL`);
-  const listStmt = db.prepare(`SELECT id, type, quantity, order_id, line_id, recorded_at
+  const adjustStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, adjustment_id)
+    SELECT part_id, 'AJUSTEMENT', quantity, decided_at, id FROM stock_adjustments
+    WHERE id = ? AND status = 'VALIDE'`);
+  const quantitiesStmt = db.prepare('SELECT quantity FROM stock_movements WHERE part_id = ?');
+  const listStmt = db.prepare(`SELECT id, type, quantity, order_id, line_id, recorded_at, adjustment_id
     FROM stock_movements WHERE part_id = ? ORDER BY id`);
 
   // Records one receipt; lines is [{ lineId, quantity }]. The caller owns the
@@ -51,6 +116,34 @@ function mount(db, lookup) {
     for (const l of lines) recordStmt.run(l.quantity, date, l.lineId, orderId);
   }
 
+  // Records the movement of an approved adjustment, dated by its decision. Like
+  // recordReceipt: synchronous, throws on failure, and the caller owns the transaction.
+  function recordAdjustment(adjustmentId) {
+    if (Number(adjustStmt.run(adjustmentId).changes) !== 1) {
+      throw new Error(`stock adjustment ${adjustmentId} is not approved: no movement stored`);
+    }
+  }
+
+  // The stock of a part, by numeric part id, as a BigInt.
+  function exactQuantity(partId) {
+    return exactSum(quantitiesStmt.all(partId));
+  }
+
+  function toMovement(r) {
+    const adjusted = r.type === 'AJUSTEMENT';
+    const movement = {
+      id: Number(r.id),
+      type: r.type,
+      quantity: Number(r.quantity),
+      orderId: adjusted ? null : Number(r.order_id),
+      lineId: adjusted ? null : Number(r.line_id),
+      date: r.recorded_at,
+    };
+    // Only on an adjustment: a receipt keeps exactly its fields.
+    if (adjusted) movement.adjustmentId = Number(r.adjustment_id);
+    return movement;
+  }
+
   // Claims only /parts/:reference/stock[?query]; returns false for any other URL.
   function handle(req, send) {
     const m = ROUTE.exec(req.url);
@@ -58,23 +151,19 @@ function mount(db, lookup) {
     // The segment stays encoded: lookup decodes it.
     lookup({ method: req.method, url: `/parts/${m[1]}` }, (status, body, headers) => {
       if (status !== 200) return send(status, body, headers);
-      const movements = listStmt.all(body.id).map((r) => ({
-        id: Number(r.id),
-        type: r.type,
-        quantity: Number(r.quantity),
-        orderId: Number(r.order_id),
-        lineId: Number(r.line_id),
-        date: r.recorded_at,
-      }));
-      // Added up here, not with an SQL SUM: node:sqlite throws when it reads a
-      // total above 2^53, which two lines of the largest quantity reach.
-      const quantity = movements.reduce((sum, mv) => sum + mv.quantity, 0);
+      const movements = listStmt.all(body.id).map(toMovement);
+      // Two sums on purpose. With an adjustment the exact one is needed: rounded steps
+      // can end below 0. With receipts only, the answer stays the one given before the
+      // adjustments existed, rounding above 2^53 included.
+      const quantity = movements.some((mv) => mv.type === 'AJUSTEMENT')
+        ? Number(exactSum(movements))
+        : movements.reduce((sum, mv) => sum + mv.quantity, 0);
       send(200, { reference: body.reference, quantity, movements });
     });
     return true;
   }
 
-  return { handle, recordReceipt };
+  return { handle, recordReceipt, exactQuantity, recordAdjustment };
 }
 
 module.exports = { mount };
