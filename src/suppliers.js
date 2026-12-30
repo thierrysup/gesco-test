@@ -135,6 +135,8 @@ function mount(db) {
     FROM suppliers ORDER BY id`);
   const listByCountryStmt = db.prepare(`SELECT id, name, country, currency, niu, contacts_json,
     lead_time_days FROM suppliers WHERE country = ? ORDER BY id`);
+  const countByCountryStmt = db.prepare(
+    'SELECT country, COUNT(*) AS n FROM suppliers GROUP BY country ORDER BY country');
   // One row per (supplier, part): the composite key makes PUT a replace (D4).
   db.exec(`CREATE TABLE IF NOT EXISTS supplier_part_prices(
     supplier_id INTEGER NOT NULL,
@@ -249,6 +251,18 @@ function mount(db) {
     send(200, suppliers);
   }
 
+  // GET /suppliers/summary: how many suppliers each country has, by country code.
+  function summary(send) {
+    let countries;
+    try {
+      countries = countByCountryStmt.all().map(({ country, n }) => ({ country, suppliers: Number(n) }));
+    } catch (e) {
+      console.error(`could not read the suppliers, check the suppliers table in the database: ${e.message}`);
+      return send(500, { error: 'could not read the suppliers' });
+    }
+    send(200, countries);
+  }
+
   // Returns true when the URL is a supplier URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/suppliers') {
@@ -267,6 +281,15 @@ function mount(db) {
         list(send, country);
         return true;
       }
+    }
+    // Before the /:id pattern, which would read "summary" as a supplier id.
+    if (req.url === '/suppliers/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      }
+      return true;
     }
     const m = /^\/suppliers\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
