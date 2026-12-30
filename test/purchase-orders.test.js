@@ -748,7 +748,7 @@ test('list: PUT /purchase-orders gives 405 Allow GET, POST and POST still create
 });
 
 // The altered order is never read alone: the single read does not catch the failure.
-test('list: an unreadable order gives 500 and the server still answers', async () => {
+test('list: an unreadable order gives 500, logs the cause and the server still answers', async (t) => {
   const dbPath = tmpDb();
   const { base, url, stop } = await start(dbPath);
   try {
@@ -757,9 +757,12 @@ test('list: an unreadable order gives 500 and the server still answers', async (
     const altered = await (await post(url, goodOrder(f))).json();
     // 2^53 + 1: node:sqlite throws when it reads this integer as a number.
     exec(dbPath, `UPDATE purchase_order_lines SET price_cents = 9007199254740993 WHERE id = ${altered.lines[0].id}`);
+    const logged = t.mock.method(console, 'error', () => {});
     const res = await fetch(url);
     assert.equal(res.status, 500);
     assert.deepEqual(await res.json(), { error: 'could not read the purchase orders' });
+    assert.equal(logged.mock.callCount(), 1);
+    assert.match(logged.mock.calls[0].arguments[0], /^could not read the purchase orders, .*: .*too large/);
     const got = await fetch(`${url}/${intact.id}`);
     assert.equal(got.status, 200);
     assert.deepEqual(await got.json(), intact);

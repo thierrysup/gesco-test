@@ -250,7 +250,8 @@ function mount(db, recordReceipt) {
     let orders;
     try {
       orders = selectOrderIdsStmt.all().map((row) => readOrder(Number(row.id)));
-    } catch {
+    } catch (e) {
+      console.error(`could not read the purchase orders, check the stored orders and lines in the database: ${e.message}`);
       return send(500, { error: 'could not read the purchase orders' });
     }
     send(200, orders);
