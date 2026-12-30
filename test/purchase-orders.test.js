@@ -219,8 +219,8 @@ test('R7: unknown ids give 404, wrong methods give 405', async () => {
       assert.equal((await res.json()).error, `purchase order ${id} not found`);
     }
     let res = await fetch(url);
-    assert.equal(res.status, 405);
-    assert.equal(res.headers.get('allow'), 'POST');
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), []);
     res = await post(`${url}/1`, {});
     assert.equal(res.status, 405);
     assert.equal(res.headers.get('allow'), 'GET');
@@ -693,5 +693,78 @@ test('ENTIERS-MAX R7: other invalid quantities keep their message', async () => 
       assert.deepEqual(await res.json(), { error: 'lines[1].quantity must be an integer > 0' });
     }
     assert.equal(countOrders(dbPath), 0);
+  } finally { await stop(); }
+});
+
+// SUIVI-COMMANDES: list of all purchase orders.
+test('list: GET /purchase-orders on an empty store returns 200 []', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), []);
+  } finally { await stop(); }
+});
+
+test('list: GET /purchase-orders returns every order by number, each as GET /purchase-orders/:id', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const ids = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await post(url, goodOrder(f));
+      assert.equal(res.status, 201);
+      ids.push((await res.json()).id);
+    }
+    // The second order is partially received, the two others stay as drafts.
+    assert.equal((await fetch(`${url}/${ids[1]}/send`, { method: 'POST' })).status, 200);
+    const sent = await (await fetch(`${url}/${ids[1]}`)).json();
+    const received = await post(`${url}/${ids[1]}/receive`, { lines: [{ lineId: sent.lines[0].id, quantity: 4 }] });
+    assert.equal(received.status, 200);
+
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    const list = await res.json();
+    assert.deepEqual(list.map((o) => o.id), ids);
+    assert.deepEqual(list.map((o) => o.status), ['BROUILLON', 'PARTIELLEMENT_REÇUE', 'BROUILLON']);
+    for (const order of list) {
+      assert.deepEqual(order, await (await fetch(`${url}/${order.id}`)).json());
+    }
+  } finally { await stop(); }
+});
+
+test('list: PUT /purchase-orders gives 405 Allow GET, POST and POST still creates', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const refused = await fetch(url, { method: 'PUT' });
+    assert.equal(refused.status, 405);
+    assert.equal(refused.headers.get('allow'), 'GET, POST');
+    assert.deepEqual(await refused.json(), { error: 'method not allowed, use GET or POST' });
+    const created = await post(url, goodOrder(f));
+    assert.equal(created.status, 201);
+    assert.deepEqual(await (await fetch(url)).json(), [await created.json()]);
+  } finally { await stop(); }
+});
+
+// The altered order is never read alone: the single read does not catch the failure.
+test('list: an unreadable order gives 500, logs the cause and the server still answers', async (t) => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const f = await fixtures(base);
+    const intact = await (await post(url, goodOrder(f))).json();
+    const altered = await (await post(url, goodOrder(f))).json();
+    // 2^53 + 1: node:sqlite throws when it reads this integer as a number.
+    exec(dbPath, `UPDATE purchase_order_lines SET price_cents = 9007199254740993 WHERE id = ${altered.lines[0].id}`);
+    const logged = t.mock.method(console, 'error', () => {});
+    const res = await fetch(url);
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: 'could not read the purchase orders' });
+    assert.equal(logged.mock.callCount(), 1);
+    assert.match(logged.mock.calls[0].arguments[0], /^could not read the purchase orders, .*: .*too large/);
+    const got = await fetch(`${url}/${intact.id}`);
+    assert.equal(got.status, 200);
+    assert.deepEqual(await got.json(), intact);
   } finally { await stop(); }
 });

@@ -176,6 +176,8 @@ function mount(db, recordReceipt) {
     FROM purchase_order_lines l LEFT JOIN parts p ON p.id = l.part_id
     WHERE l.order_id = ? ORDER BY l.id`);
 
+  const selectOrderIdsStmt = db.prepare('SELECT id FROM purchase_orders ORDER BY id');
+
   // R6 (D5): status transitions. Each transition is ONE conditional UPDATE: the
   // WHERE clause holds the rule, so SQLite checks it and writes in the same
   // statement. A SELECT then an UPDATE would leave a gap where another request
@@ -241,6 +243,18 @@ function mount(db, recordReceipt) {
     const order = selectOrderStmt.get(id);
     if (!order) return null;
     return toOrderJson(order, selectLinesStmt.all(id));
+  }
+
+  // Every order, each with the same body as the single read.
+  function list(send) {
+    let orders;
+    try {
+      orders = selectOrderIdsStmt.all().map((row) => readOrder(Number(row.id)));
+    } catch (e) {
+      console.error(`could not read the purchase orders, check the stored orders and lines in the database: ${e.message}`);
+      return send(500, { error: 'could not read the purchase orders' });
+    }
+    send(200, orders);
   }
 
   async function create(req, send) {
@@ -382,10 +396,12 @@ function mount(db, recordReceipt) {
   // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/purchase-orders') {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'GET') {
+        list(send);
+      } else if (req.method === 'POST') {
         create(req, send);
+      } else {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
       }
       return true;
     }
