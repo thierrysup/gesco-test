@@ -198,6 +198,7 @@ function createServer({ dbPath }) {
   const prices = require('./prices.js').mount(db);
   const partModels = require('./part-models.js').mount(db, lookup);
   const partList = require('./part-list.js').mount(db, prices.priceToday);
+  const modelList = require('./model-list.js').mount(db, toModelJson);
 
   // GET /parts/:reference. Called only when the URL is not exactly '/parts',
   // so the POST /parts branch (and its 404/405) is never affected.
@@ -233,10 +234,10 @@ function createServer({ dbPath }) {
   const selectModelStmt = db.prepare(`SELECT id, brand, model, displacement, type, sold, serial_required,
     colors_json, price_cents, warranty_months FROM models WHERE id = ?`);
 
-  // POST /models (exact URL).
+  // POST /models (exact URL). GET is answered before, by model-list.js.
   async function handleModels(req, send) {
     if (req.method !== 'POST') {
-      return send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      return send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
     }
     const body = await readJson(req);
     if (body.error) return send(400, { error: body.error });
@@ -370,6 +371,7 @@ function createServer({ dbPath }) {
     };
     // Raw req.url tests only (no new URL): every other URL falls through unchanged.
     if (suppliers.handle(req, send)) return;
+    if (modelList.handle(req, send)) return;
     if (req.url === '/models') return handleModels(req, send);
     const mm = /^\/models\/([^/?#]+)$/.exec(req.url);
     if (mm) return getModel(req, send, mm[1]);
