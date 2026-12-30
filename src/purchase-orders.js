@@ -1,7 +1,8 @@
 'use strict';
 // US-07: purchase orders. Mounted by server.js (D2): mount(db, recordReceipt) creates
 // the tables and returns { handle, remainingByPart }, where handle(req, send) claims only
-// /purchase-orders and /purchase-orders/... and returns true when it answered, and
+// /purchase-orders, /purchase-orders/... and GET /purchase-orders?...status... and returns
+// true when it answered, and
 // remainingByPart() gives what is still to be received of each part (reorder.js).
 // recordReceipt(orderId, lines) stores the stock movements of a receipt (stock.js). It
 // runs inside the transaction of the receipt: it must be synchronous, and throw on failure.
@@ -177,6 +178,7 @@ function mount(db, recordReceipt) {
     WHERE l.order_id = ? ORDER BY l.id`);
 
   const selectOrderIdsStmt = db.prepare('SELECT id FROM purchase_orders ORDER BY id');
+  const selectOrderIdsByStatusStmt = db.prepare('SELECT id FROM purchase_orders WHERE status = ? ORDER BY id');
 
   // R6 (D5): status transitions. Each transition is ONE conditional UPDATE: the
   // WHERE clause holds the rule, so SQLite checks it and writes in the same
@@ -245,11 +247,12 @@ function mount(db, recordReceipt) {
     return toOrderJson(order, selectLinesStmt.all(id));
   }
 
-  // Every order, each with the same body as the single read.
-  function list(send) {
+  // Every order, or those in the given status, each with the same body as the single read.
+  function list(send, status) {
     let orders;
     try {
-      orders = selectOrderIdsStmt.all().map((row) => readOrder(Number(row.id)));
+      const rows = status === undefined ? selectOrderIdsStmt.all() : selectOrderIdsByStatusStmt.all(status);
+      orders = rows.map((row) => readOrder(Number(row.id)));
     } catch (e) {
       console.error(`could not read the purchase orders, check the stored orders and lines in the database: ${e.message}`);
       return send(500, { error: 'could not read the purchase orders' });
@@ -394,6 +397,7 @@ function mount(db, recordReceipt) {
   }
 
   // Returns true when the URL is a purchase-order URL (and answers it), false otherwise.
+  // A query string is claimed only on GET with a status parameter.
   function handle(req, send) {
     if (req.url === '/purchase-orders') {
       if (req.method === 'GET') {
@@ -404,6 +408,18 @@ function mount(db, recordReceipt) {
         send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
       }
       return true;
+    }
+    if (req.method === 'GET' && req.url.startsWith('/purchase-orders?')) {
+      const query = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+      if (query.has('status')) {
+        const status = query.get('status');
+        if (STATUSES.includes(status)) {
+          list(send, status);
+        } else {
+          send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
+        }
+        return true;
+      }
     }
     const m = /^\/purchase-orders\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
