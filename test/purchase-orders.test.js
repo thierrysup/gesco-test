@@ -768,3 +768,98 @@ test('list: an unreadable order gives 500, logs the cause and the server still a
     assert.deepEqual(await got.json(), intact);
   } finally { await stop(); }
 });
+
+// SUIVI-COMMANDES: filter of the list by status. Literal names: they are the contract.
+const FIVE_STATUSES = ['BROUILLON', 'ENVOYÉE', 'ANNULÉE', 'PARTIELLEMENT_REÇUE', 'REÇUE'];
+const BAD_STATUS = 'status must be one of BROUILLON, ENVOYÉE, ANNULÉE, PARTIELLEMENT_REÇUE, REÇUE';
+const byStatus = (url, status) => fetch(`${url}?status=${encodeURIComponent(status)}`);
+
+test('filter: ?status= returns only the orders of each of the five statuses, by number', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const create = async () => (await (await post(url, goodOrder(f))).json()).id;
+    const draft1 = await create();
+    const sent = (await sentOrder(url, f)).id;
+    const cancelled = await create();
+    await act(url, cancelled, 'cancel', 200);
+    const partial = await sentOrder(url, f);
+    await receive(url, partial.id, lines([partial.lines[0].id, 4]), 200);
+    const draft2 = await create();
+    const full = await sentOrder(url, f);
+    await receive(url, full.id, lines([full.lines[0].id, 10], [full.lines[1].id, 2]), 200);
+    const expected = [[draft1, draft2], [sent], [cancelled], [partial.id], [full.id]];
+    for (const [i, status] of FIVE_STATUSES.entries()) {
+      const res = await byStatus(url, status);
+      assert.equal(res.status, 200, status);
+      const list = await res.json();
+      assert.deepEqual(list.map((o) => o.id), expected[i], status);
+      for (const order of list) {
+        assert.equal(order.status, status);
+        assert.deepEqual(order, await getOrder(url, order.id));
+      }
+    }
+  } finally { await stop(); }
+});
+
+test('filter: a status with no order returns 200 []', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const expectEmpty = async (status) => {
+      const res = await byStatus(url, status);
+      assert.equal(res.status, 200, status);
+      assert.deepEqual(await res.json(), [], status);
+    };
+    for (const status of FIVE_STATUSES) await expectEmpty(status);
+    await newOrder(base, url);
+    for (const status of FIVE_STATUSES.slice(1)) await expectEmpty(status);
+  } finally { await stop(); }
+});
+
+test('filter: an unknown, wrong-case or empty status gives 400 listing the five names', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    for (const query of ['status=LIVREE', 'status=brouillon', 'status=ENVOYEE', 'status=', 'status']) {
+      const res = await fetch(`${url}?${query}`);
+      assert.equal(res.status, 400, query);
+      assert.deepEqual(await res.json(), { error: BAD_STATUS }, query);
+    }
+    // Only a GET with a status is claimed.
+    assert.equal((await fetch(`${url}?x=1`)).status, 404);
+    assert.equal((await post(`${url}?status=BROUILLON`, {})).status, 404);
+  } finally { await stop(); }
+});
+
+test('filter: other parameters are ignored and the first status wins', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const id = await newOrder(base, url);
+    for (const query of ['status=BROUILLON&x=1', 'x=1&status=BROUILLON', 'status=BROUILLON&status=nope']) {
+      const res = await fetch(`${url}?${query}`);
+      assert.equal(res.status, 200, query);
+      assert.deepEqual((await res.json()).map((o) => o.id), [id], query);
+    }
+    const res = await fetch(`${url}?status=nope&status=BROUILLON`);
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: BAD_STATUS });
+  } finally { await stop(); }
+});
+
+// The altered order is never read alone: the single read does not catch the failure.
+test('filter: an unreadable order gives 500 only to the lists that include it', async (t) => {
+  const dbPath = tmpDb();
+  const { base, url, stop } = await start(dbPath);
+  try {
+    const f = await fixtures(base);
+    const sent = await sentOrder(url, f);
+    const altered = await (await post(url, goodOrder(f))).json();
+    exec(dbPath, `UPDATE purchase_order_lines SET price_cents = 9007199254740993 WHERE id = ${altered.lines[0].id}`);
+    t.mock.method(console, 'error', () => {});
+    const res = await byStatus(url, 'BROUILLON');
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: 'could not read the purchase orders' });
+    const ok = await byStatus(url, 'ENVOYÉE');
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), [sent]);
+  } finally { await stop(); }
+});
