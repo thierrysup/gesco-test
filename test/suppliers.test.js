@@ -148,12 +148,13 @@ test('R3: GET /suppliers/:id for an unknown id returns 404', async () => {
   } finally { await stop(); }
 });
 
-test('R3: GET /suppliers returns 405 with Allow: POST', async () => {
+test('R3: DELETE /suppliers returns 405 with Allow: GET, POST', async () => {
   const { url, stop } = await start(tmpDb());
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { method: 'DELETE' });
     assert.equal(res.status, 405);
-    assert.equal(res.headers.get('allow'), 'POST');
+    assert.equal(res.headers.get('allow'), 'GET, POST');
+    assert.deepEqual(await res.json(), { error: 'method not allowed, use GET or POST' });
   } finally { await stop(); }
 });
 
@@ -435,5 +436,88 @@ test('ENTIERS-MAX R7: other invalid leadTimeDays keep their message', async () =
       assert.deepEqual(await res.json(), { error: 'leadTimeDays must be an integer >= 0' });
     }
     assert.equal(count(dbPath), 0);
+  } finally { await stop(); }
+});
+
+// ---- LISTE-FOURNISSEURS S1: list suppliers, optional country filter ----
+
+const COUNTRY_ERROR = 'country must be an ISO 3166-1 alpha-2 code such as CM';
+
+test('LISTE-FOURNISSEURS R1: GET /suppliers lists every supplier by number, as GET /suppliers/:id', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const ids = [];
+    // Names in reverse order of the numbers, countries mixed.
+    for (const body of [{ ...foreign, name: 'Zed' }, { ...local, name: 'Mid' }, { ...foreign, name: 'Abc' }]) {
+      ids.push(await addSupplier(url, body));
+    }
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    const all = await res.json();
+    assert.deepEqual(all.map((s) => s.id), ids);
+    for (const s of all) assert.deepEqual(s, await (await fetch(`${url}/${s.id}`)).json());
+  } finally { await stop(); }
+});
+
+test('LISTE-FOURNISSEURS R2: GET /suppliers with no supplier returns 200 []', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), []);
+  } finally { await stop(); }
+});
+
+test('LISTE-FOURNISSEURS R3: ?country= keeps only that country, by number; no match returns []', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    const first = await addSupplier(url, { ...local, name: 'Zed' });
+    await addSupplier(url, foreign);
+    const second = await addSupplier(url, { ...local, name: 'Abc' });
+    await addSupplier(url, { ...foreign, country: 'NG' });
+    const res = await fetch(`${url}?country=CM`);
+    assert.equal(res.status, 200);
+    const cm = await res.json();
+    assert.deepEqual(cm.map((s) => s.id), [first, second]);
+    for (const s of cm) assert.deepEqual(s, await (await fetch(`${url}/${s.id}`)).json());
+    const none = await fetch(`${url}?country=FR`);
+    assert.equal(none.status, 200);
+    assert.deepEqual(await none.json(), []);
+  } finally { await stop(); }
+});
+
+test('LISTE-FOURNISSEURS R4: a badly written or empty country returns 400 naming country', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    await addSupplier(url, local);
+    for (const code of ['cm', 'Cameroun', 'C', 'CMR', 'C1', '%20CM', '']) {
+      const res = await fetch(`${url}?country=${code}`);
+      assert.equal(res.status, 400, `country '${code}'`);
+      assert.deepEqual(await res.json(), { error: COUNTRY_ERROR });
+    }
+    // Other query strings and methods stay unclaimed.
+    assert.equal((await fetch(`${url}?pays=CM`)).status, 404);
+    assert.equal((await fetch(`${url}?`)).status, 404);
+    assert.equal((await post(`${url}?country=CM`, local)).status, 404);
+  } finally { await stop(); }
+});
+
+test('LISTE-FOURNISSEURS: an unreadable stored row makes the list answer 500 and the server keeps answering', async (t) => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    const id = await addSupplier(url, local);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare('UPDATE suppliers SET contacts_json = ? WHERE id = ?').run('not json', id);
+    } finally { db.close(); }
+    const log = t.mock.method(console, 'error', () => {});
+    for (const target of [url, `${url}?country=CM`]) {
+      const res = await getInTime(target);
+      assert.equal(res.status, 500, target);
+      assert.deepEqual(await res.json(), { error: 'could not read the suppliers' });
+    }
+    assert.equal(log.mock.callCount(), 2);
+    assert.equal((await postInTime(url, foreign)).status, 201);
   } finally { await stop(); }
 });
