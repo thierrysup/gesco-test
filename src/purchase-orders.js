@@ -179,6 +179,7 @@ function mount(db, recordReceipt) {
 
   const selectOrderIdsStmt = db.prepare('SELECT id FROM purchase_orders ORDER BY id');
   const selectOrderIdsByStatusStmt = db.prepare('SELECT id FROM purchase_orders WHERE status = ? ORDER BY id');
+  const countByStatusStmt = db.prepare('SELECT status, COUNT(*) AS n FROM purchase_orders GROUP BY status');
 
   // R6 (D5): status transitions. Each transition is ONE conditional UPDATE: the
   // WHERE clause holds the rule, so SQLite checks it and writes in the same
@@ -258,6 +259,22 @@ function mount(db, recordReceipt) {
       return send(500, { error: 'could not read the purchase orders' });
     }
     send(200, orders);
+  }
+
+  // Number of orders, in total and in each of the five statuses, zeros included.
+  function summary(send) {
+    let total = 0;
+    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    try {
+      for (const { status, n } of countByStatusStmt.all()) {
+        byStatus[status] = Number(n);
+        total += Number(n);
+      }
+    } catch (e) {
+      console.error(`could not read the purchase order summary, check the purchase_orders table in the database: ${e.message}`);
+      return send(500, { error: 'could not read the purchase order summary' });
+    }
+    send(200, { total, byStatus });
   }
 
   async function create(req, send) {
@@ -420,6 +437,15 @@ function mount(db, recordReceipt) {
         }
         return true;
       }
+    }
+    // Before the /:id pattern, which would read "summary" as an order id.
+    if (req.url === '/purchase-orders/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      }
+      return true;
     }
     const m = /^\/purchase-orders\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
