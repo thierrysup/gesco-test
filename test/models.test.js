@@ -86,16 +86,14 @@ test('R1: missing or invalid fields return 400 and store nothing', async () => {
   } finally { await stop(); }
 });
 
-// R1: /models accepts only POST.
-test('R1: GET and PUT /models return 405 with Allow: POST', async () => {
+// R1: /models accepts only GET and POST.
+test('R1: PUT /models returns 405 with Allow: GET, POST', async () => {
   const { url, stop } = await start(tmpDb());
   try {
-    for (const method of ['GET', 'PUT']) {
-      const res = await fetch(url, { method });
-      assert.equal(res.status, 405, method);
-      assert.equal(res.headers.get('allow'), 'POST');
-      assert.equal((await res.json()).error, 'method not allowed, use POST');
-    }
+    const res = await fetch(url, { method: 'PUT' });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'GET, POST');
+    assert.equal((await res.json()).error, 'method not allowed, use GET or POST');
   } finally { await stop(); }
 });
 
