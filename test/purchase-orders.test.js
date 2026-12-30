@@ -863,3 +863,69 @@ test('filter: an unreadable order gives 500 only to the lists that include it', 
     assert.deepEqual(await ok.json(), [sent]);
   } finally { await stop(); }
 });
+
+// R6: summary of the orders, total and count of each of the five statuses.
+async function expectSummary(url, total, counts) {
+  const res = await fetch(`${url}/summary`);
+  assert.equal(res.status, 200);
+  const byStatusCounts = Object.fromEntries(FIVE_STATUSES.map((s, i) => [s, counts[i]]));
+  assert.deepEqual(await res.json(), { total, byStatus: byStatusCounts });
+}
+
+test('summary: an empty store gives total 0 and five zeros; only that exact URL, only GET', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    await expectSummary(url, 0, [0, 0, 0, 0, 0]);
+    const res = await post(`${url}/summary`, {});
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'GET');
+    assert.equal((await fetch(`${url}/summary?x=1`)).status, 404);
+  } finally { await stop(); }
+});
+
+test('summary: statuses with no order stay at 0 and the single read is unchanged', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const first = await (await post(url, goodOrder(f))).json();
+    for (let i = 0; i < 2; i++) assert.equal((await post(url, goodOrder(f))).status, 201);
+    await sentOrder(url, f);
+    await expectSummary(url, 4, [3, 1, 0, 0, 0]);
+    assert.deepEqual(await getOrder(url, 1), first);
+  } finally { await stop(); }
+});
+
+test('summary: counts every status after send, cancel and receive', async () => {
+  const { base, url, stop } = await start(tmpDb());
+  try {
+    const f = await fixtures(base);
+    const create = async () => (await (await post(url, goodOrder(f))).json()).id;
+    await create();
+    await sentOrder(url, f);
+    await sentOrder(url, f);
+    for (let i = 0; i < 3; i++) await act(url, await create(), 'cancel', 200);
+    const partial = await sentOrder(url, f);
+    await receive(url, partial.id, lines([partial.lines[0].id, 4]), 200);
+    for (let i = 0; i < 2; i++) {
+      const full = await sentOrder(url, f);
+      await receive(url, full.id, lines([full.lines[0].id, 10], [full.lines[1].id, 2]), 200);
+    }
+    await expectSummary(url, 9, [1, 2, 3, 1, 2]);
+  } finally { await stop(); }
+});
+
+test('summary: an unreadable store gives 500, logs the cause and the server still answers', async (t) => {
+  const dbPath = tmpDb();
+  const { url, stop } = await start(dbPath);
+  try {
+    exec(dbPath, 'ALTER TABLE purchase_orders RENAME TO purchase_orders_gone');
+    const logged = t.mock.method(console, 'error', () => {});
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${url}/summary`);
+      assert.equal(res.status, 500);
+      assert.deepEqual(await res.json(), { error: 'could not read the purchase order summary' });
+    }
+    assert.equal(logged.mock.callCount(), 2);
+    assert.match(logged.mock.calls[0].arguments[0], /^could not read the purchase order summary, .*no such table/);
+  } finally { await stop(); }
+});
