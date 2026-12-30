@@ -197,6 +197,7 @@ function createServer({ dbPath }) {
   const selectStmt = db.prepare('SELECT id, reference, designation, price_cents FROM parts WHERE reference = ?');
   const prices = require('./prices.js').mount(db);
   const partModels = require('./part-models.js').mount(db, lookup);
+  const partList = require('./part-list.js').mount(db, prices.priceToday);
 
   // GET /parts/:reference. Called only when the URL is not exactly '/parts',
   // so the POST /parts branch (and its 404/405) is never affected.
@@ -382,10 +383,11 @@ function createServer({ dbPath }) {
     if (stock.handle(req, send)) return;
     if (stockAdjustments.handle(req, send)) return;
     if (reorder.handle(req, send)) return;
+    if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
-      res.setHeader('Allow', 'POST');
-      return send(405, { error: 'method not allowed, use POST' });
+      res.setHeader('Allow', 'GET, POST');
+      return send(405, { error: 'method not allowed, use GET or POST' });
     }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
