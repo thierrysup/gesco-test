@@ -1,11 +1,15 @@
 'use strict';
 // US-06: suppliers. Mounted by server.js (D2): mount(db) creates the table and
-// returns handle(req, send), which claims only /suppliers and /suppliers/...
+// returns handle(req, send), which claims only /suppliers, /suppliers/... and
+// GET /suppliers?country=.
 
 // One list for the table CHECK and the validator (D4).
 const CURRENCIES = ['XAF', 'USD', 'CNY', 'EUR', 'NGN'];
 // Local supplier country: the NIU is required for it only (D4).
 const LOCAL_COUNTRY = 'CM';
+// Country rule and error, shared by creation and the list filter.
+const COUNTRY_CODE = /^[A-Z]{2}$/;
+const COUNTRY_ERROR = 'country must be an ISO 3166-1 alpha-2 code such as CM';
 
 function isText(v) {
   return typeof v === 'string' && v.trim() !== '';
@@ -29,8 +33,8 @@ function validateSupplier(body) {
   }
   const { name, country, currency, niu, contacts, leadTimeDays } = body;
   if (!isText(name)) return { error: 'name is required (non-empty text)' };
-  if (typeof country !== 'string' || !/^[A-Z]{2}$/.test(country)) {
-    return { error: 'country must be an ISO 3166-1 alpha-2 code such as CM' };
+  if (typeof country !== 'string' || !COUNTRY_CODE.test(country)) {
+    return { error: COUNTRY_ERROR };
   }
   if (!CURRENCIES.includes(currency)) {
     return { error: `currency must be one of ${CURRENCIES.join(', ')}` };
@@ -127,6 +131,10 @@ function mount(db) {
     lead_time_days) VALUES (?, ?, ?, ?, ?, ?)`);
   const selectStmt = db.prepare(`SELECT id, name, country, currency, niu, contacts_json, lead_time_days
     FROM suppliers WHERE id = ?`);
+  const listStmt = db.prepare(`SELECT id, name, country, currency, niu, contacts_json, lead_time_days
+    FROM suppliers ORDER BY id`);
+  const listByCountryStmt = db.prepare(`SELECT id, name, country, currency, niu, contacts_json,
+    lead_time_days FROM suppliers WHERE country = ? ORDER BY id`);
   // One row per (supplier, part): the composite key makes PUT a replace (D4).
   db.exec(`CREATE TABLE IF NOT EXISTS supplier_part_prices(
     supplier_id INTEGER NOT NULL,
@@ -225,15 +233,40 @@ function mount(db) {
     send(200, toSupplierJson(row));
   }
 
+  // Every supplier, or those of the given country, each with the same body as the single read.
+  function list(send, country) {
+    if (country !== undefined && !COUNTRY_CODE.test(country)) {
+      return send(400, { error: COUNTRY_ERROR });
+    }
+    let suppliers;
+    try {
+      const rows = country === undefined ? listStmt.all() : listByCountryStmt.all(country);
+      suppliers = rows.map(toSupplierJson);
+    } catch (e) {
+      console.error(`could not read the suppliers, check the suppliers table in the database: ${e.message}`);
+      return send(500, { error: 'could not read the suppliers' });
+    }
+    send(200, suppliers);
+  }
+
   // Returns true when the URL is a supplier URL (and answers it), false otherwise.
   function handle(req, send) {
     if (req.url === '/suppliers') {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'GET') {
+        list(send);
+      } else if (req.method === 'POST') {
         create(req, send);
+      } else {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
       }
       return true;
+    }
+    if (req.method === 'GET' && req.url.startsWith('/suppliers?')) {
+      const country = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1)).get('country');
+      if (country !== null) {
+        list(send, country);
+        return true;
+      }
     }
     const m = /^\/suppliers\/([^/?#]+)(\/.*)?$/.exec(req.url);
     if (!m) return false;
