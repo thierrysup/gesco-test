@@ -370,6 +370,9 @@ test('R12: a failed read of the list answers 500', async (t) => {
     assert.equal(res.status, 500);
     assert.deepEqual(res.body, { error: 'could not read the sales' });
     assert.match(log.mock.calls[0].arguments[0], /could not read the sales, check/);
+  });
+});
+
 // R17: statuses are written by SQL, the history only reads them.
 function setStatus(dbPath, id, status) {
   withDb(dbPath, (db) => db.prepare('UPDATE sales SET status = ? WHERE id = ?').run(status, id));
@@ -448,5 +451,113 @@ test('R17: a read failure answers 500 and leaves no transaction open', async () 
     assert.deepEqual(res.body, { error: 'could not read the sales' });
     // A transaction left open would make the next BEGIN fail with a 500.
     assert.equal((await request('GET', '/customers/999/sales')).status, 404);
+  });
+});
+
+// Puts stock on a part: an adjustment declared, then approved by another person.
+async function addStock(request, reference, quantity) {
+  const declared = await request('POST', `/parts/${reference}/stock/adjustments`,
+    { quantity, reason: 'AUTRE', comment: 'opening stock', author: 'Awa' });
+  assert.equal(declared.status, 201);
+  const approved = await request('POST', `/stock-adjustments/${declared.body.id}/approve`, { author: 'Bello' });
+  assert.equal(approved.status, 200);
+}
+const stockOf = async (request, reference) => (await request('GET', `/parts/${reference}/stock`)).body;
+const salesOf = async (request, reference) =>
+  (await stockOf(request, reference)).movements.filter((m) => m.type === 'VENTE');
+
+// Parts A (stock 5) and B (stock 3), and a draft sale 1 taking the given quantities.
+async function draft(request, quantityA, quantityB) {
+  await setup(request);
+  await addStock(request, 'A', 5);
+  await addStock(request, 'B', 3);
+  assert.equal((await request('POST', '/sales', sale(['A', quantityA], ['B', quantityB]))).status, 201);
+}
+
+// Sale 1 is in the given status, and no sale movement exists.
+async function assertNotValidated(dbPath, request, status = 'BROUILLON') {
+  assert.equal((await request('GET', '/sales/1')).body.status, status);
+  for (const [reference, quantity] of [['A', 5], ['B', 3]]) {
+    assert.equal((await stockOf(request, reference)).quantity, quantity, reference);
+    assert.deepEqual(await salesOf(request, reference), [], reference);
+  }
+}
+
+test('R10: validating a draft lowers the stock, one VENTE movement per line', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await draft(request, 2, 3);
+    const before = (await request('GET', '/sales/1')).body;
+    const res = await request('POST', '/sales/1/validate');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { ...before, status: 'VALIDÉE' });
+    assert.deepEqual((await request('GET', '/sales/1')).body, res.body);
+    for (const [reference, left, sold] of [['A', 3, -2], ['B', 0, -3]]) {
+      assert.equal((await stockOf(request, reference)).quantity, left, reference);
+      assert.deepEqual((await salesOf(request, reference)).map((m) => [m.quantity, m.saleId]), [[sold, 1]], reference);
+    }
+  });
+});
+
+test('R10: one line short of stock answers 409 naming the part and changes nothing', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await draft(request, 2, 4);
+    const res = await request('POST', '/sales/1/validate');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'not enough stock of part B to validate sale 1' });
+    await assertNotValidated(dbPath, request);
+  });
+});
+
+test('R10: a validated sale is not validated again', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await draft(request, 2, 1);
+    assert.equal((await request('POST', '/sales/1/validate')).status, 200);
+    const res = await request('POST', '/sales/1/validate');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'sale 1 cannot be validated, its status is VALIDÉE' });
+    assert.equal((await salesOf(request, 'A')).length, 1);
+    assert.equal((await stockOf(request, 'A')).quantity, 3);
+  });
+});
+
+test('R10: a cancelled sale answers 409 and nothing moves', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await draft(request, 2, 1);
+    setStatus(dbPath, 1, 'ANNULÉE');
+    const res = await request('POST', '/sales/1/validate');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'sale 1 cannot be validated, its status is ANNULÉE' });
+    await assertNotValidated(dbPath, request, 'ANNULÉE');
+  });
+});
+
+test('R10: an unknown sale answers 404, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const seg of ['999', 'abc', '0']) {
+      const res = await request('POST', `/sales/${seg}/validate`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `sale ${seg} not found` });
+    }
+    const res = await request('GET', '/sales/1/validate');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+  });
+});
+
+test('R10: a failed write answers 500 and leaves the sale a draft with no movement', async (t) => {
+  const dbPath = tmpDb();
+  const log = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    await draft(request, 2, 1);
+    // Aborts the movement of the second line, after the first one is written.
+    withDb(dbPath, (db) => db.exec(`CREATE TRIGGER fail_second BEFORE INSERT ON stock_movements
+      WHEN NEW.sale_line_id = 2 BEGIN SELECT RAISE(ABORT, 'boom'); END`));
+    const res = await request('POST', '/sales/1/validate');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not validate the sale' });
+    assert.match(log.mock.calls[0].arguments[0], /could not validate the sale, check/);
+    await assertNotValidated(dbPath, request);
   });
 });
