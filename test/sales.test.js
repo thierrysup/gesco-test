@@ -221,7 +221,7 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
     await setup(request);
     assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
     for (const [method, url, allow] of [
-      ['GET', '/sales', 'POST'], ['DELETE', '/sales', 'POST'],
+      ['DELETE', '/sales', 'GET, POST'],
       ['POST', '/sales/1', 'GET'], ['DELETE', '/sales/1', 'GET'],
     ]) {
       const res = await request(method, url);
@@ -236,5 +236,79 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
     const returns = await request('GET', '/sales/1/returns');
     assert.equal(returns.status, 404);
     assert.deepEqual(returns.body, { error: 'not found' });
+  });
+});
+
+const byStatus = (status) => `/sales?status=${encodeURIComponent(status)}`;
+
+test('R12: with no sale the list is empty, filtered or not', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const url of ['/sales', byStatus('BROUILLON')]) {
+      const res = await request('GET', url);
+      assert.equal(res.status, 200, url);
+      assert.deepEqual(res.body, [], url);
+    }
+  });
+});
+
+test('R12: sales are listed by number, each as read alone, and filtered by status', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const other = await request('POST', '/customers', { name: 'Bello', phone: '677000111', city: 'Garoua' });
+    assert.equal(other.status, 201);
+    for (const body of [
+      sale(['A', 1]), { ...sale(['B', 2]), customerId: 2 }, sale(['B', 1], ['A', 3]),
+      { ...sale(['A', 2]), customerId: 2 }, sale(['B', 4]),
+    ]) {
+      assert.equal((await request('POST', '/sales', body)).status, 201);
+    }
+    const emptyStatus = await request('GET', byStatus('ANNULÉE'));
+    assert.equal(emptyStatus.status, 200);
+    assert.deepEqual(emptyStatus.body, []);
+    // The validate and cancel routes are other stages: write the statuses directly.
+    withDb(dbPath, (db) => {
+      const update = db.prepare('UPDATE sales SET status = ? WHERE id = ?');
+      for (const [status, id] of [['VALIDÉE', 2], ['VALIDÉE', 4], ['ANNULÉE', 3]]) update.run(status, id);
+    });
+    const all = [];
+    for (let id = 1; id <= 5; id++) all.push((await request('GET', `/sales/${id}`)).body);
+    for (const [url, ids] of [
+      ['/sales', [1, 2, 3, 4, 5]],
+      [byStatus('BROUILLON'), [1, 5]],
+      [byStatus('VALIDÉE'), [2, 4]],
+      [byStatus('ANNULÉE'), [3]],
+    ]) {
+      const res = await request('GET', url);
+      assert.equal(res.status, 200, url);
+      assert.deepEqual(res.body, ids.map((id) => all[id - 1]), url);
+    }
+  });
+});
+
+test('R12: an unknown status answers 400, a query without status is not claimed', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const status of ['', 'VALIDEE', 'brouillon', 'X']) {
+      const res = await request('GET', `/sales?status=${status}`);
+      assert.equal(res.status, 400, status);
+      assert.deepEqual(res.body, { error: 'status must be one of BROUILLON, VALIDÉE, ANNULÉE' });
+    }
+    const res = await request('GET', '/sales?x=1');
+    assert.equal(res.status, 404);
+    assert.deepEqual(res.body, { error: 'not found' });
+  });
+});
+
+test('R12: a failed read of the list answers 500', async (t) => {
+  const dbPath = tmpDb();
+  const log = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
+    withDb(dbPath, (db) => db.exec('DROP TABLE sale_lines'));
+    const res = await request('GET', '/sales');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not read the sales' });
+    assert.match(log.mock.calls[0].arguments[0], /could not read the sales, check/);
   });
 });
