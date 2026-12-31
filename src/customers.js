@@ -1,11 +1,16 @@
 'use strict';
-// Customers: record one and read it back. A phone belongs to one customer only, however
+// Customers: record one, read it back, list them by name. A phone belongs to one customer only, however
 // it is written: phone_key, the phone without its separators, carries the uniqueness.
 
 // One segment only: /customers/:id/... belongs to other modules.
 const COLLECTION = /^\/customers(\?.*)?$/;
 const ITEM = /^\/customers\/([^/?#]+)$/;
 const SEPARATORS = /[\s.\-()\[\]]/g;
+
+// NFC so that a composed and a decomposed 'é' compare equal.
+const fold = (s) => s.normalize('NFC').toLowerCase();
+// French order, not SQL's binary one, which puts lower case and accented names after Z.
+const byName = (a, b) => a.name.localeCompare(b.name, 'fr') || a.id - b.id;
 
 function validateCustomer(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -38,6 +43,7 @@ function mount(db, { readJson }) {
     city TEXT NOT NULL)`);
   const insertStmt = db.prepare('INSERT INTO customers(name, phone, phone_key, city) VALUES (?, ?, ?, ?)');
   const selectStmt = db.prepare('SELECT id, name, phone, city FROM customers WHERE id = ?');
+  const listStmt = db.prepare('SELECT id, name, phone, city FROM customers');
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -73,13 +79,37 @@ function mount(db, { readJson }) {
     send(200, toCustomerJson(row));
   }
 
+  // city is the folded city to keep, or null for every customer.
+  function list(send, city) {
+    let customers;
+    try {
+      customers = listStmt.all().filter((row) => city === null || fold(row.city) === city)
+        .map(toCustomerJson).sort(byName);
+    } catch (e) {
+      console.error(`could not list the customers, check the customers table in the database: ${e.message}`);
+      return send(500, { error: 'could not list the customers' });
+    }
+    send(200, customers);
+  }
+
   // Claims only /customers and /customers/:id; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'POST') {
         create(req, send);
+      } else if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
+      } else if (req.url === '/customers') {
+        list(send, null);
+      } else {
+        const city = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1)).get('city');
+        if (city === null) return false;
+        const wanted = fold(city.trim());
+        if (wanted === '') {
+          send(400, { error: 'city must be a non-empty city name' });
+        } else {
+          list(send, wanted);
+        }
       }
       return true;
     }
