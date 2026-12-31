@@ -1,4 +1,11 @@
 'use strict';
+// Sales: record a draft sale and read it back with its total. Each line keeps the price
+// in force on the day of the sale. No stock is moved by a draft, nor by its cancellation.
+
+// Only these routes: any other /sales/:id/... belongs to other modules.
+const COLLECTION = /^\/sales(?:\?.*)?$/;
+const ITEM = /^\/sales\/([^/?#]+)$/;
+const CANCEL = /^\/sales\/([^/?#]+)\/cancel$/;
 // Sales: record a draft sale, read it back with its total, and list the sales. Each line keeps the price
 // in force on the day of the sale. No stock is moved by a draft.
 
@@ -158,6 +165,29 @@ function mount(db, { readJson, priceToday }) {
     send(200, sale);
   }
 
+  // One conditional UPDATE: the WHERE clause holds the rule, so only a draft is cancelled.
+  const cancelStmt = db.prepare("UPDATE sales SET status = 'ANNULÉE' WHERE id = ? AND status = 'BROUILLON'");
+
+  // seg is one raw URL segment.
+  function cancel(send, seg) {
+    const notFound = { error: `sale ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let cancelled;
+    let sale;
+    try {
+      cancelled = Number(cancelStmt.run(Number(seg)).changes) === 1;
+      // After a refusal, read only to tell an unknown sale from a wrong status.
+      sale = readSale(Number(seg));
+    } catch (e) {
+      console.error(`could not cancel the sale, check the sales and sale_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not cancel the sale' });
+    }
+    if (!sale) return send(404, notFound);
+    if (!cancelled) return send(409, { error: `cannot cancel a sale in status ${sale.status}` });
+    send(200, sale);
+  }
+
+  // Claims only /sales, /sales/:id and /sales/:id/cancel; returns false for any other URL.
   // Every sale, or those in the given status, by number, each with the body of the single read.
   function list(send, status) {
     let sales;
@@ -236,6 +266,15 @@ function mount(db, { readJson, priceToday }) {
         } else {
           send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
         }
+      }
+      return true;
+    }
+    const c = CANCEL.exec(req.url);
+    if (c) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        cancel(send, c[1]);
       }
       return true;
     }
