@@ -2,11 +2,15 @@
 // Stock of a part: the movements that explain it, and GET /parts/:reference/stock.
 // The stock is never stored: it is always the sum of the movements.
 // Also creates stock_adjustments, which the movements reference (stock-adjustments.js).
+// The movements also reference sale_lines and sale_returns, created by sales.js.
 
 const ROUTE = /^\/parts\/([^/?#]+)\/stock(\?.*)?$/;
 
-// Two shapes only: a receipt has its order and its line, an adjustment has its
-// adjustment. The explicit IS NULL tests matter: SQLite accepts a CHECK that gives NULL.
+// Four shapes only: a receipt has its order and its line, an adjustment has its
+// adjustment, a sale (stock going out) has its sale line, a return has its sale line
+// and its return. A sale line has one sale and possibly several returns, so only
+// return_id is UNIQUE. The explicit IS NULL tests matter: SQLite accepts a CHECK that
+// gives NULL.
 // recorded_at is null when the date of the receipt was not kept.
 function createMovements(db, table) {
   db.exec(`CREATE TABLE ${table}(
@@ -18,14 +22,24 @@ function createMovements(db, table) {
     line_id INTEGER REFERENCES purchase_order_lines(id),
     recorded_at TEXT,
     adjustment_id INTEGER UNIQUE REFERENCES stock_adjustments(id),
+    sale_line_id INTEGER REFERENCES sale_lines(id),
+    return_id INTEGER UNIQUE REFERENCES sale_returns(id),
     CHECK((type = 'RECEPTION' AND quantity > 0
-        AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL)
+        AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NULL AND return_id IS NULL)
       OR (type = 'AJUSTEMENT' AND quantity <> 0
-        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL)))`);
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL
+        AND sale_line_id IS NULL AND return_id IS NULL)
+      OR (type = 'VENTE' AND quantity < 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NOT NULL AND return_id IS NULL)
+      OR (type = 'RETOUR' AND quantity > 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NOT NULL AND return_id IS NOT NULL)))`);
 }
 
 // Creates the tables, and rebuilds once a stock_movements table made before the
-// adjustments: SQLite cannot relax its constraints in place. All in one transaction:
+// sales, with or without the adjustments: SQLite cannot relax its constraints in place. All in one transaction:
 // an error leaves the old table as it was, and is not caught by the caller, so the
 // server does not start.
 function prepareSchema(db) {
@@ -49,11 +63,12 @@ function prepareSchema(db) {
     const columns = db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name);
     if (columns.length === 0) {
       createMovements(db, 'stock_movements');
-    } else if (!columns.includes('adjustment_id')) {
+    } else if (!columns.includes('sale_line_id')) {
       createMovements(db, 'rebuilt_movements');
       // The ids are copied: they are the order in which the movements were stored.
-      db.exec(`INSERT INTO rebuilt_movements(id, part_id, type, quantity, order_id, line_id, recorded_at)
-        SELECT id, part_id, type, quantity, order_id, line_id, recorded_at FROM stock_movements ORDER BY id`);
+      // Every column of the old table exists in the new one.
+      const copied = columns.join(', ');
+      db.exec(`INSERT INTO rebuilt_movements(${copied}) SELECT ${copied} FROM stock_movements ORDER BY id`);
       // Also drops its index and its triggers, created again below.
       db.exec('DROP TABLE stock_movements');
       db.exec('ALTER TABLE rebuilt_movements RENAME TO stock_movements');
@@ -104,9 +119,20 @@ function mount(db, lookup) {
   const adjustStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, adjustment_id)
     SELECT part_id, 'AJUSTEMENT', quantity, decided_at, id FROM stock_adjustments
     WHERE id = ? AND status = 'VALIDE'`);
+  // One movement per line of a validated sale, leaving the stock. No date is kept on
+  // the sale: the movement takes the time it is recorded.
+  const sellStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, sale_line_id)
+    SELECT l.part_id, 'VENTE', -l.quantity, ?, l.id FROM sale_lines l JOIN sales s ON s.id = l.sale_id
+    WHERE s.id = ? AND s.status = 'VALIDÉE' ORDER BY l.id`);
+  const saleLineCountStmt = db.prepare('SELECT COUNT(*) AS n FROM sale_lines WHERE sale_id = ?');
+  const returnStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, sale_line_id, return_id)
+    SELECT l.part_id, 'RETOUR', r.quantity, r.created_at, l.id, r.id
+    FROM sale_returns r JOIN sale_lines l ON l.id = r.sale_line_id WHERE r.id = ?`);
   const quantitiesStmt = db.prepare('SELECT quantity FROM stock_movements WHERE part_id = ?');
-  const listStmt = db.prepare(`SELECT id, type, quantity, order_id, line_id, recorded_at, adjustment_id
-    FROM stock_movements WHERE part_id = ? ORDER BY id`);
+  const listStmt = db.prepare(`SELECT m.id, m.type, m.quantity, m.order_id, m.line_id, m.recorded_at,
+      m.adjustment_id, m.sale_line_id, l.sale_id
+    FROM stock_movements m LEFT JOIN sale_lines l ON l.id = m.sale_line_id
+    WHERE m.part_id = ? ORDER BY m.id`);
 
   // Records one receipt; lines is [{ lineId, quantity }]. The caller owns the
   // transaction: this function is synchronous and lets errors through, so that
@@ -124,23 +150,46 @@ function mount(db, lookup) {
     }
   }
 
+  // Records the movements of a validated sale: set its status first, in the same
+  // transaction. It does not refuse a second call for the same sale: the caller checks
+  // that the sale was a draft. Like recordReceipt: synchronous, throws on failure, and
+  // the caller owns the transaction.
+  function recordSale(saleId) {
+    const stored = Number(sellStmt.run(new Date().toISOString(), saleId).changes);
+    if (stored === 0 || stored !== Number(saleLineCountStmt.get(saleId).n)) {
+      throw new Error(`sale ${saleId}: no stock movement to store, set it to VALIDÉE and check that it has lines`);
+    }
+  }
+
+  // Records the movement of a stored return, dated like it. A second call for the same
+  // return fails on the UNIQUE return_id. Same contract as recordSale.
+  function recordReturn(returnId) {
+    if (Number(returnStmt.run(returnId).changes) !== 1) {
+      throw new Error(`sale return ${returnId} not found: store it before its movement`);
+    }
+  }
+
   // The stock of a part, by numeric part id, as a BigInt.
   function exactQuantity(partId) {
     return exactSum(quantitiesStmt.all(partId));
   }
 
   function toMovement(r) {
-    const adjusted = r.type === 'AJUSTEMENT';
+    const received = r.type === 'RECEPTION';
     const movement = {
       id: Number(r.id),
       type: r.type,
       quantity: Number(r.quantity),
-      orderId: adjusted ? null : Number(r.order_id),
-      lineId: adjusted ? null : Number(r.line_id),
+      orderId: received ? Number(r.order_id) : null,
+      lineId: received ? Number(r.line_id) : null,
       date: r.recorded_at,
     };
-    // Only on an adjustment: a receipt keeps exactly its fields.
-    if (adjusted) movement.adjustmentId = Number(r.adjustment_id);
+    // Each type adds only its own fields: a receipt keeps exactly its fields.
+    if (r.type === 'AJUSTEMENT') movement.adjustmentId = Number(r.adjustment_id);
+    if (r.type === 'VENTE' || r.type === 'RETOUR') {
+      movement.saleId = Number(r.sale_id);
+      movement.saleLineId = Number(r.sale_line_id);
+    }
     return movement;
   }
 
@@ -152,10 +201,10 @@ function mount(db, lookup) {
     lookup({ method: req.method, url: `/parts/${m[1]}` }, (status, body, headers) => {
       if (status !== 200) return send(status, body, headers);
       const movements = listStmt.all(body.id).map(toMovement);
-      // Two sums on purpose. With an adjustment the exact one is needed: rounded steps
-      // can end below 0. With receipts only, the answer stays the one given before the
-      // adjustments existed, rounding above 2^53 included.
-      const quantity = movements.some((mv) => mv.type === 'AJUSTEMENT')
+      // Two sums on purpose. With any other movement than a receipt the exact one is
+      // needed: rounded steps can end below 0. With receipts only, the answer stays the
+      // one given before the adjustments existed, rounding above 2^53 included.
+      const quantity = movements.some((mv) => mv.type !== 'RECEPTION')
         ? Number(exactSum(movements))
         : movements.reduce((sum, mv) => sum + mv.quantity, 0);
       send(200, { reference: body.reference, quantity, movements });
@@ -163,7 +212,7 @@ function mount(db, lookup) {
     return true;
   }
 
-  return { handle, recordReceipt, exactQuantity, recordAdjustment };
+  return { handle, recordReceipt, exactQuantity, recordAdjustment, recordSale, recordReturn };
 }
 
 module.exports = { mount };

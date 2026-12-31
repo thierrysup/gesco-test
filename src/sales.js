@@ -60,6 +60,13 @@ function mount(db, { readJson, priceToday }) {
     quantity INTEGER NOT NULL CHECK(quantity > 0),
     unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
     UNIQUE(sale_id, part_id))`);
+  // Created here so that it exists before stock.js, whose movements reference it.
+  db.exec(`CREATE TABLE IF NOT EXISTS sale_returns(
+    id INTEGER PRIMARY KEY,
+    sale_line_id INTEGER NOT NULL REFERENCES sale_lines(id),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL)`);
   const customerStmt = db.prepare('SELECT id FROM customers WHERE id = ?');
   const partStmt = db.prepare('SELECT id, price_cents FROM parts WHERE reference = ?');
   const insertSaleStmt = db.prepare("INSERT INTO sales(customer_id, status) VALUES (?, 'BROUILLON')");

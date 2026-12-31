@@ -481,20 +481,30 @@ async function checkUpgrade(afterSnapshot) {
       (2, 1, 'RECEPTION', 4, 1, 1, NULL, NULL),
       (3, 1, 'AJUSTEMENT', -3, NULL, NULL, '2026-01-05T09:00:00.000Z', 1);`);
   const tables = Object.keys(dump(dbPath));
+  // stock_movements is rebuilt for the sales: its rows are compared on the columns of
+  // the previous version, and its own SQL is left out.
+  const oldColumns = 'id, part_id, type, quantity, order_id, line_id, recorded_at, adjustment_id';
+  const rebuilt = 'stock_movements';
   // Only the objects of the previous version are compared: later versions may add their own.
   // The type is part of the key, as a trigger may share its name with a table.
   const key = ({ type, name }) => `${type} ${name}`;
   const oldObjects = new Set(all(dbPath, 'SELECT type, name FROM sqlite_master').map(key));
   const state = () => ({
-    rows: dump(dbPath, tables),
+    rows: {
+      ...dump(dbPath, tables.filter((name) => name !== rebuilt)),
+      [rebuilt]: all(dbPath, `SELECT ${oldColumns} FROM ${rebuilt} ORDER BY id`),
+    },
     schema: all(dbPath, 'SELECT type, name, sql FROM sqlite_master ORDER BY type, name')
-      .filter((object) => oldObjects.has(key(object))),
+      .filter((object) => oldObjects.has(key(object)))
+      .map((object) => (key(object) === `table ${rebuilt}` ? { ...object, sql: null } : object)),
   });
   const before = state();
   afterSnapshot?.(dbPath);
   const rule = { reference: 'A', minimum: 15, quantity: 20, supplierId: 1 };
   await withServer(dbPath, async (api) => {
     assert.deepEqual(state(), before, 'after the first start');
+    assert.deepEqual(all(dbPath, `SELECT sale_line_id, return_id FROM ${rebuilt}`),
+      Array(before.rows[rebuilt].length).fill({ sale_line_id: null, return_id: null }));
     assert.deepEqual(await api.proposals(), []);
     assert.deepEqual(await api.putRule('A', 15, 20, 1), rule);
   });
