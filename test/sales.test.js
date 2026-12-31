@@ -239,6 +239,80 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
   });
 });
 
+const emptySummary = { total: 0, byStatus: { BROUILLON: 0, VALIDÉE: 0, ANNULÉE: 0 }, validatedTotal: 0 };
+// The validate and cancel routes are not used: the status is written directly.
+const setStatus = (dbPath, id, status) =>
+  withDb(dbPath, (db) => db.prepare('UPDATE sales SET status = ? WHERE id = ?').run(status, id));
+async function addSales(request, ...bodies) {
+  for (const body of bodies) assert.equal((await request('POST', '/sales', body)).status, 201);
+}
+
+test('R18: the summary of an empty database gives every status at zero', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const res = await request('GET', '/sales/summary');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, emptySummary);
+  });
+});
+
+test('R18: drafts are counted and add nothing to the validated amount', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    await addSales(request, sale(['A', 1]), sale(['B', 2]));
+    const res = await request('GET', '/sales/summary');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, {
+      total: 2, byStatus: { BROUILLON: 2, VALIDÉE: 0, ANNULÉE: 0 }, validatedTotal: 0,
+    });
+  });
+});
+
+test('R18: the summary counts each status and adds up the validated sales only, at their sale price', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    // Validated: 0.1 + 0.2, then 3 x 0.1. A floating sum would give 0.6000000000000001.
+    await addSales(request, sale(['A', 1], ['B', 1]), sale(['A', 3]), sale(['B', 5]), sale(['A', 7]));
+    setStatus(dbPath, 1, 'VALIDÉE');
+    setStatus(dbPath, 2, 'VALIDÉE');
+    setStatus(dbPath, 3, 'ANNULÉE');
+    const expected = {
+      total: 4, byStatus: { BROUILLON: 1, VALIDÉE: 2, ANNULÉE: 1 }, validatedTotal: 0.6,
+    };
+    const res = await request('GET', '/sales/summary');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, expected);
+    await changePrice(request, 'A', 99, today());
+    assert.deepEqual((await request('GET', '/sales/summary')).body, expected);
+  });
+});
+
+test('R18: the summary route takes GET only and leaves the sale read alone', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    await addSales(request, sale(['A', 1]));
+    for (const method of ['POST', 'DELETE']) {
+      const res = await request(method, '/sales/summary');
+      assert.equal(res.status, 405, method);
+      assert.equal(res.allow, 'GET');
+    }
+    assert.equal((await request('GET', '/sales/summary')).status, 200);
+    assert.equal((await request('GET', '/sales/summary?x=1')).status, 404);
+    assert.equal((await request('GET', '/sales/1')).status, 200);
+  });
+});
+
+test('R18: an unreadable store answers 500, logs the cause and keeps serving', async (t) => {
+  const dbPath = tmpDb();
+  const log = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    withDb(dbPath, (db) => db.exec('ALTER TABLE sales RENAME TO sales_gone'));
+    for (let i = 0; i < 2; i++) {
+      const res = await request('GET', '/sales/summary');
+      assert.equal(res.status, 500);
+      assert.deepEqual(res.body, { error: 'could not read the sales summary' });
+    }
+    assert.match(log.mock.calls[0].arguments[0], /could not read the sales summary.*no such table/);
 // R11: POST /sales/:id/cancel
 test('R11: a draft sale is cancelled without any stock movement', async () => {
   const dbPath = tmpDb();
