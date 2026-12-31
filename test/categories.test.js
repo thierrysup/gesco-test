@@ -115,3 +115,128 @@ test('categories and their unique names survive a restart', async () => {
     assert.equal((await request('POST', '/categories', { name: 'éclairage' })).status, 409);
   });
 });
+
+async function addPart(request, reference) {
+  const res = await request('POST', '/parts', { reference, designation: 'Ampoule', price: 4.5 });
+  assert.equal(res.status, 201, `${reference}: ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+async function assign(request, reference, category) {
+  const res = await request('PUT', `/parts/${reference}/category`, { categoryId: category.id });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { reference, category });
+}
+
+async function assertCategory(request, reference, category) {
+  const res = await request('GET', `/parts/${reference}/category`);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { reference, category });
+}
+
+async function assertNoCategory(request, reference) {
+  const res = await request('GET', `/parts/${reference}/category`);
+  assert.equal(res.status, 404, JSON.stringify(res.body));
+  assert.equal(res.body.error, `part ${reference} has no category`);
+}
+
+test('PUT gives a part its category and GET reads it', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await addPart(request, 'A1');
+    const eclairage = await add(request, 'Éclairage');
+    await assign(request, 'A1', eclairage);
+    await assertCategory(request, 'A1', eclairage);
+  });
+});
+
+test('a second PUT replaces the category, which survives a restart', async () => {
+  const dbPath = tmpDb();
+  let freins;
+  await withServer(dbPath, async (request) => {
+    await addPart(request, 'A1');
+    const eclairage = await add(request, 'Éclairage');
+    freins = await add(request, 'Freins');
+    await assign(request, 'A1', eclairage);
+    await assign(request, 'A1', freins);
+    await assertCategory(request, 'A1', freins);
+  });
+  await withServer(dbPath, async (request) => {
+    await assertCategory(request, 'A1', freins);
+  });
+});
+
+test('a part with no category answers 404 on GET', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await addPart(request, 'A1');
+    await assertNoCategory(request, 'A1');
+  });
+});
+
+test('an unknown part answers 404 naming it on GET and PUT', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const freins = await add(request, 'Freins');
+    for (const [method, body] of [['GET'], ['PUT', { categoryId: freins.id }]]) {
+      const res = await request(method, '/parts/NOPE/category', body);
+      assert.equal(res.status, 404, `${method}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.error, 'reference NOPE not found');
+    }
+  });
+});
+
+test('an unknown category answers 404 naming it and stores nothing', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await addPart(request, 'A1');
+    await addPart(request, 'B2');
+    const freins = await add(request, 'Freins');
+    await assign(request, 'B2', freins);
+    for (const reference of ['A1', 'B2']) {
+      const res = await request('PUT', `/parts/${reference}/category`, { categoryId: 999 });
+      assert.equal(res.status, 404, JSON.stringify(res.body));
+      assert.equal(res.body.error, 'category 999 not found');
+    }
+    await assertNoCategory(request, 'A1');
+    await assertCategory(request, 'B2', freins);
+  });
+});
+
+test('PUT answers 400 to a bad body and keeps the stored category', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await addPart(request, 'A1');
+    const freins = await add(request, 'Freins');
+    await assign(request, 'A1', freins);
+    const bodies = ['{', 'null', '[]', '1', {}, ...[0, -1, 1.5, '1', null, 9007199254740992]
+      .map((categoryId) => ({ categoryId }))];
+    for (const body of bodies) {
+      const res = await request('PUT', '/parts/A1/category', body);
+      assert.equal(res.status, 400, `${JSON.stringify(body)}: ${JSON.stringify(res.body)}`);
+    }
+    await assertCategory(request, 'A1', freins);
+  });
+});
+
+test('another method on the category of a part answers 405 with the allowed ones', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await addPart(request, 'A1');
+    for (const method of ['DELETE', 'POST']) {
+      const res = await request(method, '/parts/A1/category');
+      assert.equal(res.status, 405, method);
+      assert.equal(res.allow, 'GET, PUT');
+    }
+  });
+});
+
+test('an encoded reference works, and GET /parts/:reference is unchanged', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const part = await addPart(request, 'AB 12');
+    const freins = await add(request, 'Freins');
+    const expected = { reference: 'AB 12', category: freins };
+    const put = await request('PUT', '/parts/AB%2012/category', { categoryId: freins.id });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    assert.deepEqual(put.body, expected);
+    const got = await request('GET', '/parts/AB%2012/category');
+    assert.deepEqual(got.body, expected);
+    const sheet = await request('GET', '/parts/AB%2012');
+    assert.deepEqual(sheet.body, part);
+    assert.deepEqual(Object.keys(sheet.body).sort(), ['designation', 'id', 'price', 'reference']);
+  });
+});
