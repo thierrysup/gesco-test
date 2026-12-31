@@ -307,6 +307,10 @@ function createServer({ dbPath }) {
   const insertEquivStmt = db.prepare('INSERT INTO part_equivalences(part_a_id, part_b_id) VALUES (?, ?)');
   const suppliers = require('./suppliers.js').mount(db);
   const unsuppliedParts = require('./unsupplied-parts.js').mount(db);
+  // customers, then sales, before stock: sales references customers, and foreign keys
+  // are enforced.
+  const customers = require('./customers.js').mount(db, { readJson });
+  const sales = require('./sales.js').mount(db, { readJson, priceToday: prices.priceToday });
   const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
@@ -316,7 +320,6 @@ function createServer({ dbPath }) {
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
   const stockAdjustments = require('./stock-adjustments.js').mount(db, { lookup, readJson, stock });
   const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
-  const customers = require('./customers.js').mount(db, { readJson });
   const partSheet = require('./part-sheet.js').mount({
     lookupPart: (req, send) => lookup(req, prices.wrapLookupSend(send)),
     listModels: partModels.list,
@@ -393,6 +396,7 @@ function createServer({ dbPath }) {
     if (categories.handle(req, send)) return;
     if (locations.handle(req, send)) return;
     if (customers.handle(req, send)) return;
+    if (sales.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
