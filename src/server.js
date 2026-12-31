@@ -307,6 +307,7 @@ function createServer({ dbPath }) {
   const insertEquivStmt = db.prepare('INSERT INTO part_equivalences(part_a_id, part_b_id) VALUES (?, ?)');
   const suppliers = require('./suppliers.js').mount(db);
   const unsuppliedParts = require('./unsupplied-parts.js').mount(db);
+  const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
   const purchaseOrders = require('./purchase-orders.js')
@@ -387,6 +388,7 @@ function createServer({ dbPath }) {
     if (stockAdjustments.handle(req, send)) return;
     if (reorder.handle(req, send)) return;
     if (unsuppliedParts.handle(req, send)) return;
+    if (locations.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
