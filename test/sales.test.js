@@ -239,6 +239,66 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
   });
 });
 
+// R11: POST /sales/:id/cancel
+test('R11: a draft sale is cancelled without any stock movement', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const created = await request('POST', '/sales', sale(['A', 4], ['B', 1]));
+    assert.equal(created.status, 201);
+    const stock = await request('GET', '/parts/A/stock');
+    assert.equal(stock.status, 200);
+    const movements = count(dbPath, 'stock_movements');
+    const cancelled = { ...created.body, status: 'ANNULÉE' };
+    const res = await request('POST', '/sales/1/cancel');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, cancelled);
+    assert.deepEqual((await request('GET', '/sales/1')).body, cancelled);
+    assert.equal(count(dbPath, 'stock_movements'), movements);
+    assert.deepEqual((await request('GET', '/parts/A/stock')).body, stock.body);
+  });
+});
+
+test('R11: a validated sale cannot be cancelled and is unchanged', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const created = await request('POST', '/sales', sale(['A', 1]));
+    assert.equal(created.status, 201);
+    withDb(dbPath, (db) => db.prepare("UPDATE sales SET status = 'VALIDÉE' WHERE id = 1").run());
+    const res = await request('POST', '/sales/1/cancel');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'cannot cancel a sale in status VALIDÉE' });
+    assert.deepEqual((await request('GET', '/sales/1')).body, { ...created.body, status: 'VALIDÉE' });
+  });
+});
+
+test('R11: a cancelled sale cannot be cancelled again and is unchanged', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
+    const first = await request('POST', '/sales/1/cancel');
+    assert.equal(first.status, 200);
+    const second = await request('POST', '/sales/1/cancel');
+    assert.equal(second.status, 409);
+    assert.deepEqual(second.body, { error: 'cannot cancel a sale in status ANNULÉE' });
+    assert.deepEqual((await request('GET', '/sales/1')).body, first.body);
+  });
+});
+
+test('R11: cancelling an unknown sale answers 404, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
+    for (const seg of ['999', 'abc', '0']) {
+      const res = await request('POST', `/sales/${seg}/cancel`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `sale ${seg} not found` });
+    }
+    const res = await request('GET', '/sales/1/cancel');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+    assert.equal((await request('GET', '/sales/1')).body.status, 'BROUILLON');
 const byStatus = (status) => `/sales?status=${encodeURIComponent(status)}`;
 
 test('R12: with no sale the list is empty, filtered or not', async () => {
