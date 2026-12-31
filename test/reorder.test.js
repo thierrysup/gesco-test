@@ -463,7 +463,9 @@ CREATE TRIGGER stock_movements_no_delete BEFORE DELETE ON stock_movements
       BEGIN SELECT RAISE(ABORT, 'a stock movement is never deleted'); END;
 `;
 
-test('R8: a database of the previous version keeps its data and its rules through two restarts', async () => {
+// Upgrades a database of the previous version through two server starts. afterSnapshot, if given,
+// changes the database once its state is recorded.
+async function checkUpgrade(afterSnapshot) {
   const dbPath = tmpDb();
   exec(dbPath, OLD_SCHEMA);
   exec(dbPath, `
@@ -479,11 +481,17 @@ test('R8: a database of the previous version keeps its data and its rules throug
       (2, 1, 'RECEPTION', 4, 1, 1, NULL, NULL),
       (3, 1, 'AJUSTEMENT', -3, NULL, NULL, '2026-01-05T09:00:00.000Z', 1);`);
   const tables = Object.keys(dump(dbPath));
+  // Only the objects of the previous version are compared: later versions may add their own.
+  // The type is part of the key, as a trigger may share its name with a table.
+  const key = ({ type, name }) => `${type} ${name}`;
+  const oldObjects = new Set(all(dbPath, 'SELECT type, name FROM sqlite_master').map(key));
   const state = () => ({
     rows: dump(dbPath, tables),
-    schema: all(dbPath, "SELECT name, sql FROM sqlite_master WHERE tbl_name <> 'reorder_rules' ORDER BY name"),
+    schema: all(dbPath, 'SELECT type, name, sql FROM sqlite_master ORDER BY type, name')
+      .filter((object) => oldObjects.has(key(object))),
   });
   const before = state();
+  afterSnapshot?.(dbPath);
   const rule = { reference: 'A', minimum: 15, quantity: 20, supplierId: 1 };
   await withServer(dbPath, async (api) => {
     assert.deepEqual(state(), before, 'after the first start');
@@ -495,4 +503,9 @@ test('R8: a database of the previous version keeps its data and its rules throug
     assert.deepEqual(await api.rule('A'), rule);
     assert.deepEqual(await api.proposals(), exampleProposal(1));
   });
-});
+}
+
+test('R8: a database of the previous version keeps its data and its rules through two restarts', () => checkUpgrade());
+
+test('R8: a table unrelated to the previous version does not fail the schema check', () =>
+  checkUpgrade((dbPath) => exec(dbPath, 'CREATE TABLE unrelated(id INTEGER PRIMARY KEY)')));
