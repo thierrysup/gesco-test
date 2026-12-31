@@ -213,3 +213,90 @@ test('R13: another method answers 405 with Allow', async () => {
     }
   });
 });
+
+const returnsOf = (request, saleId) => request('GET', `/sales/${saleId}/returns`);
+
+test('R15: a sale lists its own returns only, in the order recorded', async () => {
+  await withServer(async (request) => {
+    await setup(request);
+    const a = (await post(request, '/sales',
+      { customerId: 1, lines: [{ partReference: 'A', quantity: 5 }, { partReference: 'B', quantity: 5 }] })).id;
+    await post(request, `/sales/${a}/validate`, undefined, 200);
+    const b = await validatedSale(request, 5);
+    const ofA = [];
+    const ofB = [];
+    for (const [sale, partReference, quantity, into] of [
+      [a, 'B', 1, ofA], [b, 'A', 2, ofB], [a, 'A', 1, ofA], [b, 'A', 1, ofB], [a, 'B', 3, ofA],
+    ]) {
+      const res = await giveBack(request, sale, quantity, { partReference, reason: `reason ${quantity}` });
+      assert.equal(res.status, 201);
+      into.push(res.body);
+    }
+    for (const [sale, expected] of [[a, ofA], [b, ofB]]) {
+      const res = await returnsOf(request, sale);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, expected);
+    }
+  });
+});
+
+test('R15: a sale with no return answers an empty list', async () => {
+  await withServer(async (request) => {
+    await setup(request);
+    for (const sale of [await validatedSale(request, 2), await draftSale(request, 2)]) {
+      const res = await returnsOf(request, sale);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, []);
+    }
+  });
+});
+
+test('R15: the returns of an unknown sale answer 404', async () => {
+  await withServer(async (request) => {
+    for (const seg of ['999', 'abc', '0']) {
+      const res = await returnsOf(request, seg);
+      assert.equal(res.status, 404, seg);
+      assert.deepEqual(res.body, { error: `sale ${seg} not found` });
+    }
+  });
+});
+
+test('R15: the route allows GET and POST only', async () => {
+  await withServer(async (request) => {
+    const res = await request('DELETE', '/sales/1/returns');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET, POST');
+    assert.deepEqual(res.body, { error: 'method not allowed, use GET or POST' });
+  });
+});
+
+test('R15: the returns are still listed after a restart', async () => {
+  await withServer(async (request, dbPath) => {
+    await setup(request);
+    const sale = await validatedSale(request, 5);
+    assert.equal((await giveBack(request, sale, 2)).status, 201);
+    const before = await returnsOf(request, sale);
+    assert.equal(before.body.length, 1);
+    const server = createServer({ dbPath });
+    await new Promise((r) => server.listen(0, r));
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/sales/${sale}/returns`,
+        { signal: AbortSignal.timeout(5000) });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), before.body);
+    } finally { await new Promise((r) => server.close(r)); }
+  });
+});
+
+test('R15: a failed read answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withServer(async (request, dbPath) => {
+    await setup(request);
+    const sale = await validatedSale(request, 2);
+    withDb(dbPath, (db) => db.exec('ALTER TABLE sale_returns RENAME COLUMN reason TO motive'));
+    const res = await returnsOf(request, sale);
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not read the returns' });
+    assert.match(log.mock.calls[0].arguments[0], /could not read the returns, check.*reason/);
+  });
+});
