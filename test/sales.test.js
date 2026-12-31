@@ -1,0 +1,240 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { createServer } = require('../src/server.js');
+
+const today = () => new Date().toISOString().slice(0, 10);
+const MAX = Number.MAX_SAFE_INTEGER;
+
+function tmpDb() {
+  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sales-')), 's.db');
+}
+function withDb(dbPath, fn) {
+  const db = new DatabaseSync(dbPath);
+  try { return fn(db); } finally { db.close(); }
+}
+const count = (dbPath, table) =>
+  withDb(dbPath, (db) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n));
+function assertNothingStored(dbPath) {
+  assert.equal(count(dbPath, 'sales'), 0);
+  assert.equal(count(dbPath, 'sale_lines'), 0);
+}
+
+// Runs fn on a server over dbPath. A string body is sent as is, to send invalid JSON.
+async function withServer(dbPath, fn) {
+  const server = createServer({ dbPath });
+  await new Promise((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = async (method, url, body) => {
+    const res = await fetch(base + url, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined || typeof body === 'string' ? body : JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    return { status: res.status, body: await res.json(), allow: res.headers.get('allow') };
+  };
+  try {
+    return await fn(request);
+  } finally { await new Promise((r) => server.close(r)); }
+}
+
+async function addPart(request, reference, price) {
+  const res = await request('POST', '/parts', { reference, designation: `Part ${reference}`, price });
+  assert.equal(res.status, 201);
+}
+async function changePrice(request, reference, price, effectiveDate) {
+  const res = await request('POST', `/parts/${reference}/prices`, { price, effectiveDate, author: 'gérant' });
+  assert.equal(res.status, 201);
+}
+// One customer (id 1) and two parts: A costs 0.1 today (created at 5), B costs 0.2.
+async function setup(request) {
+  const res = await request('POST', '/customers', { name: 'Awa', phone: '699123456', city: 'Douala' });
+  assert.equal(res.status, 201);
+  await addPart(request, 'A', 5);
+  await changePrice(request, 'A', 0.1, '2026-01-01');
+  await addPart(request, 'B', 0.2);
+}
+const sale = (...lines) => ({
+  customerId: 1,
+  lines: lines.map(([partReference, quantity]) => ({ partReference, quantity })),
+});
+
+test('R9: a draft sale is created with the prices of the day and read back', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    const expected = {
+      id: 1, customerId: 1, status: 'BROUILLON',
+      lines: [
+        { partReference: 'B', quantity: 1, unitPrice: 0.2, lineTotal: 0.2 },
+        { partReference: 'A', quantity: 1, unitPrice: 0.1, lineTotal: 0.1 },
+      ],
+      total: 0.3,
+    };
+    const created = await request('POST', '/sales', sale([' B ', 1], ['A', 1]));
+    assert.equal(created.status, 201);
+    assert.deepEqual(created.body, expected);
+    const read = await request('GET', '/sales/1');
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body, expected);
+  });
+});
+
+test('R9: a sale keeps its price after a later change, also after a restart', async () => {
+  const dbPath = tmpDb();
+  let first;
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await changePrice(request, 'A', 99, '2999-01-01');
+    const created = await request('POST', '/sales', sale(['A', 3]));
+    assert.equal(created.status, 201);
+    first = created.body;
+    assert.equal(first.lines[0].unitPrice, 0.1);
+    assert.equal(first.total, 0.3);
+    await changePrice(request, 'A', 7, today());
+    assert.deepEqual((await request('GET', '/sales/1')).body, first);
+    const second = await request('POST', '/sales', sale(['A', 3]));
+    assert.equal(second.status, 201);
+    assert.equal(second.body.id, 2);
+    assert.equal(second.body.lines[0].unitPrice, 7);
+    assert.equal(second.body.total, 21);
+  });
+  await withServer(dbPath, async (request) => {
+    const read = await request('GET', '/sales/1');
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body, first);
+  });
+});
+
+test('R9: an unknown customer or part answers 404 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const cases = [
+      [{ ...sale(['A', 1]), customerId: 999 }, 'customer 999 not found'],
+      [sale(['NOPE', 1]), 'part NOPE not found'],
+      [sale(['A', 1], ['NOPE', 1]), 'part NOPE not found'],
+    ];
+    for (const [body, error] of cases) {
+      const res = await request('POST', '/sales', body);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error });
+    }
+    assertNothingStored(dbPath);
+  });
+});
+
+test('R9: an invalid sale answers 400 naming the field and stores nothing', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const line = { partReference: 'A', quantity: 1 };
+    const ok = { customerId: 1, lines: [line] };
+    const cases = [
+      ['{nope', /not valid JSON/],
+      ['null', /body must be/],
+      [[ok], /body must be/],
+      [{ lines: [line] }, /^customerId/],
+      [{ ...ok, customerId: 0 }, /^customerId/],
+      [{ ...ok, customerId: '1' }, /^customerId/],
+      [{ ...ok, customerId: 1.5 }, /^customerId/],
+      [{ customerId: 1 }, /^lines /],
+      [{ ...ok, lines: [] }, /^lines /],
+      [{ ...ok, lines: line }, /^lines /],
+      [{ ...ok, lines: [null] }, /^lines\[0\] /],
+      [{ ...ok, lines: [line, 'A'] }, /^lines\[1\] /],
+      [{ ...ok, lines: [{ quantity: 1 }] }, /^lines\[0\]\.partReference/],
+      [{ ...ok, lines: [{ ...line, partReference: '  ' }] }, /^lines\[0\]\.partReference/],
+      [{ ...ok, lines: [{ ...line, partReference: 12 }] }, /^lines\[0\]\.partReference/],
+      ...[undefined, 0, -1, 1.5, '1', MAX + 1].map(
+        (quantity) => [{ ...ok, lines: [{ ...line, quantity }] }, /^lines\[0\]\.quantity/]),
+    ];
+    for (const [body, error] of cases) {
+      const res = await request('POST', '/sales', body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.match(res.body.error, error);
+    }
+    assertNothingStored(dbPath);
+  });
+});
+
+test('R9: the same part twice answers 400 and stores nothing', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const res = await request('POST', '/sales', sale(['A', 1], [' A ', 2]));
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, /part A appears twice/);
+    assertNothingStored(dbPath);
+  });
+});
+
+test('R9: a total above the safe integer range in cents answers 400, the limit is accepted', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await addPart(request, 'CENT', 0.01);
+    await addPart(request, 'CENT2', 0.01);
+    for (const body of [sale(['B', MAX]), sale(['CENT', MAX], ['CENT2', 1])]) {
+      const res = await request('POST', '/sales', body);
+      assert.equal(res.status, 400);
+      assert.match(res.body.error, /total is too large/);
+    }
+    assertNothingStored(dbPath);
+    const res = await request('POST', '/sales', sale(['CENT', MAX - 1], ['CENT2', 1]));
+    assert.equal(res.status, 201);
+    assert.equal(res.body.total, MAX / 100);
+  });
+});
+
+test('R9: a draft sale leaves the stock unchanged', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const before = await request('GET', '/parts/A/stock');
+    assert.equal(before.status, 200);
+    assert.equal((await request('POST', '/sales', sale(['A', 4]))).status, 201);
+    assert.deepEqual((await request('GET', '/parts/A/stock')).body, before.body);
+    assert.equal(count(dbPath, 'stock_movements'), 0);
+  });
+});
+
+test('R9: the sales table accepts the three statuses and no other', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
+  });
+  withDb(dbPath, (db) => {
+    const update = db.prepare('UPDATE sales SET status = ? WHERE id = 1');
+    for (const status of ['VALIDÉE', 'ANNULÉE', 'BROUILLON']) assert.equal(update.run(status).changes, 1);
+    assert.throws(() => update.run('PAYÉE'), /CHECK constraint failed/);
+  });
+});
+
+test('R9: wrong methods, unknown sales and other URLs', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', sale(['A', 1]))).status, 201);
+    for (const [method, url, allow] of [
+      ['GET', '/sales', 'POST'], ['DELETE', '/sales', 'POST'],
+      ['POST', '/sales/1', 'GET'], ['DELETE', '/sales/1', 'GET'],
+    ]) {
+      const res = await request(method, url);
+      assert.equal(res.status, 405, `${method} ${url}`);
+      assert.equal(res.allow, allow);
+    }
+    for (const seg of ['999', 'abc', '0']) {
+      const res = await request('GET', `/sales/${seg}`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `sale ${seg} not found` });
+    }
+    const returns = await request('GET', '/sales/1/returns');
+    assert.equal(returns.status, 404);
+    assert.deepEqual(returns.body, { error: 'not found' });
+  });
+});
