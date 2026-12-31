@@ -315,6 +315,7 @@ function createServer({ dbPath }) {
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
   const stockAdjustments = require('./stock-adjustments.js').mount(db, { lookup, readJson, stock });
   const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
+  const customers = require('./customers.js').mount(db, { readJson });
   const partSheet = require('./part-sheet.js').mount({
     lookupPart: (req, send) => lookup(req, prices.wrapLookupSend(send)),
     listModels: partModels.list,
@@ -387,6 +388,7 @@ function createServer({ dbPath }) {
     if (stockAdjustments.handle(req, send)) return;
     if (reorder.handle(req, send)) return;
     if (unsuppliedParts.handle(req, send)) return;
+    if (customers.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
