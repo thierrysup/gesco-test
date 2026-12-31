@@ -317,6 +317,8 @@ function createServer({ dbPath }) {
     exactQuantity: (partId) => stock.exactQuantity(partId),
     recordSale: (saleId) => stock.recordSale(saleId),
   });
+  // Mounted after sales.js, which creates the tables it reads.
+  const bestSellers = require('./best-sellers.js').mount(db);
   const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
@@ -405,6 +407,7 @@ function createServer({ dbPath }) {
     if (customers.handle(req, send)) return;
     if (sales.handle(req, send)) return;
     if (returns.handle(req, send)) return;
+    if (bestSellers.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
