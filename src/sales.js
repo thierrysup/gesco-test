@@ -1,22 +1,16 @@
 'use strict';
 // Sales: record a draft sale and read it back with its total. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft, nor by its cancellation.
+// in force on the day of the sale. No stock is moved by a draft. The summary counts the
+// sales per status and adds up the amount of the validated ones.
+//
+// Also lists the sales and a customer's sales history with the total of the validated ones.
+// Cancelling a draft moves no stock either.
 
 // Only these routes: any other /sales/:id/... belongs to other modules.
 const COLLECTION = /^\/sales(?:\?.*)?$/;
 const ITEM = /^\/sales\/([^/?#]+)$/;
 const CANCEL = /^\/sales\/([^/?#]+)\/cancel$/;
-// Sales: record a draft sale, read it back with its total, and list the sales. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft.
-
-// Only /sales and /sales/:id: /sales/:id/... belongs to other modules.
-// Sales: record a draft sale and read it back with its total. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft. Also a customer's sales
-// history with the total of the validated ones.
-
-// Only these two routes under /sales: /sales/:id/... belongs to other modules.
-const COLLECTION = /^\/sales(?:\?.*)?$/;
-const ITEM = /^\/sales\/([^/?#]+)$/;
+const VALIDATION = /^\/sales\/([^/?#]+)\/validate(\?.*)?$/;
 const HISTORY = /^\/customers\/([^/?#]+)\/sales(?:\?.*)?$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 const STATUSES = ['BROUILLON', 'VALIDÉE', 'ANNULÉE'];
@@ -53,7 +47,7 @@ function validateSale(body) {
   return { sale: { customerId, lines: out } };
 }
 
-function mount(db, { readJson, priceToday }) {
+function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
   // The three statuses are there from the start: SQLite cannot widen a CHECK in place.
   const statusList = STATUSES.map((s) => `'${s}'`).join(',');
   db.exec(`CREATE TABLE IF NOT EXISTS sales(
@@ -150,6 +144,47 @@ function mount(db, { readJson, priceToday }) {
     send(201, sale);
   }
 
+  const draftLinesStmt = db.prepare(`SELECT l.part_id, p.reference, l.quantity
+    FROM sale_lines l JOIN parts p ON p.id = l.part_id WHERE l.sale_id = ? ORDER BY l.id`);
+  const setValidatedStmt = db.prepare("UPDATE sales SET status = 'VALIDÉE' WHERE id = ? AND status = 'BROUILLON'");
+
+  // Checks every line before the first write. Runs inside the caller's transaction.
+  function takeFromStock(id) {
+    const sale = saleStmt.get(id);
+    if (!sale) throw new Refusal(404, `sale ${id} not found`);
+    if (sale.status !== 'BROUILLON') {
+      throw new Refusal(409, `sale ${id} cannot be validated, its status is ${sale.status}`);
+    }
+    for (const l of draftLinesStmt.all(id)) {
+      if (exactQuantity(l.part_id) < BigInt(l.quantity)) {
+        throw new Refusal(409, `not enough stock of part ${l.reference} to validate sale ${id}`);
+      }
+    }
+    if (Number(setValidatedStmt.run(id).changes) !== 1) throw new Error(`sale ${id} was not updated`);
+    recordSale(id);
+    // Read before COMMIT: a 500 never follows a stored validation.
+    return readSale(id);
+  }
+
+  // seg is one raw URL segment. Nothing is awaited: every request shares this connection.
+  function validate(send, seg) {
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, { error: `sale ${seg} not found` });
+    let sale;
+    try {
+      // IMMEDIATE takes the write lock before the reads: the status and the stock
+      // cannot change between the checks and the writes.
+      db.exec('BEGIN IMMEDIATE');
+      sale = takeFromStock(Number(seg));
+      db.exec('COMMIT');
+    } catch (e) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      if (e instanceof Refusal) return send(e.status, { error: e.message });
+      console.error(`could not validate the sale, check the sales, sale_lines and stock_movements tables in the database: ${e.message}`);
+      return send(500, { error: 'could not validate the sale' });
+    }
+    send(200, sale);
+  }
+
   // seg is one raw URL segment.
   function read(send, seg) {
     const notFound = { error: `sale ${seg} not found` };
@@ -163,6 +198,32 @@ function mount(db, { readJson, priceToday }) {
     }
     if (!sale) return send(404, notFound);
     send(200, sale);
+  }
+
+  const countByStatusStmt = db.prepare('SELECT status, COUNT(*) AS n FROM sales GROUP BY status');
+  // Not summed in SQL: a SUM of large amounts can overflow.
+  const validatedLinesStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
+    FROM sale_lines l JOIN sales s ON s.id = l.sale_id WHERE s.status = 'VALIDÉE'`);
+
+  // Number of sales, in total and per status, zeros included, and the gross amount of
+  // the validated ones: returns are not deducted.
+  function summary(send) {
+    let total = 0;
+    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    let cents = 0n;
+    try {
+      for (const { status, n } of countByStatusStmt.all()) {
+        byStatus[status] = Number(n);
+        total += Number(n);
+      }
+      for (const l of validatedLinesStmt.all()) {
+        cents += BigInt(l.quantity) * BigInt(l.unit_price_cents);
+      }
+    } catch (e) {
+      console.error(`could not read the sales summary, check the sales and sale_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the sales summary' });
+    }
+    send(200, { total, byStatus, validatedTotal: Number(cents) / 100 });
   }
 
   // One conditional UPDATE: the WHERE clause holds the rule, so only a draft is cancelled.
@@ -187,7 +248,6 @@ function mount(db, { readJson, priceToday }) {
     send(200, sale);
   }
 
-  // Claims only /sales, /sales/:id and /sales/:id/cancel; returns false for any other URL.
   // Every sale, or those in the given status, by number, each with the body of the single read.
   function list(send, status) {
     let sales;
@@ -201,11 +261,9 @@ function mount(db, { readJson, priceToday }) {
     send(200, sales);
   }
 
-  // Claims only /sales and /sales/:id; returns false for any other URL, and for a GET
-  // on /sales with a query that has no status.
   const customerSalesStmt = db.prepare('SELECT id FROM sales WHERE customer_id = ? ORDER BY id');
   // Gross amounts: returns are not deducted.
-  const validatedLinesStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
+  const customerValidatedStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
     FROM sale_lines l JOIN sales s ON s.id = l.sale_id WHERE s.customer_id = ? AND s.status = 'VALIDÉE'`);
 
   // null for an unknown customer. Runs inside the caller's transaction.
@@ -214,7 +272,7 @@ function mount(db, { readJson, priceToday }) {
     const sales = customerSalesStmt.all(customerId).map((row) => readSale(row.id));
     // Summed in cents from the lines: adding the euro totals would drift.
     let total = 0n;
-    for (const l of validatedLinesStmt.all(customerId)) {
+    for (const l of customerValidatedStmt.all(customerId)) {
       total += BigInt(l.quantity) * BigInt(l.unit_price_cents);
     }
     return { customerId, sales, validatedTotal: Number(total) / 100 };
@@ -239,7 +297,9 @@ function mount(db, { readJson, priceToday }) {
     send(200, found);
   }
 
-  // Claims only /sales, /sales/:id and /customers/:id/sales; returns false for any other URL.
+  // Claims only /sales, /sales/summary, /sales/:id, /sales/:id/validate, /sales/:id/cancel
+  // and /customers/:id/sales; returns false for any other URL, and for a GET on /sales
+  // with a query that has no status.
   function handle(req, send) {
     const h = HISTORY.exec(req.url);
     if (h) {
@@ -269,12 +329,30 @@ function mount(db, { readJson, priceToday }) {
       }
       return true;
     }
+    const v = VALIDATION.exec(req.url);
+    if (v) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        validate(send, v[1]);
+      }
+      return true;
+    }
     const c = CANCEL.exec(req.url);
     if (c) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         cancel(send, c[1]);
+      }
+      return true;
+    }
+    // Before the /:id pattern, which would read "summary" as a sale number.
+    if (req.url === '/sales/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       }
       return true;
     }

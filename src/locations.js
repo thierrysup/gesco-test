@@ -1,8 +1,10 @@
 'use strict';
-// Storage locations: a unique code and a label, and the location of each part.
+// Storage locations: a unique code and a label, the location of each part, and the parts
+// stored in a location.
 
 const ROUTE = /^\/locations(\?.*)?$/;
 const PART_ROUTE = /^\/parts\/([^/?#]+)\/location(\?.*)?$/;
+const PARTS_ROUTE = /^\/locations\/([^/?#]+)\/parts(\?.*)?$/;
 
 function isText(v) {
   return typeof v === 'string' && v.trim() !== '';
@@ -42,6 +44,9 @@ function mount(db, { readJson, lookup }) {
   const selectIdStmt = db.prepare('SELECT id FROM locations WHERE code_key = ?');
   const assignStmt = db.prepare(`INSERT INTO part_locations(part_id, location_id) VALUES (?, ?)
     ON CONFLICT(part_id) DO UPDATE SET location_id = excluded.location_id`);
+  const selectPartsStmt = db.prepare(`SELECT p.reference, p.designation
+    FROM part_locations pl JOIN parts p ON p.id = pl.part_id
+    WHERE pl.location_id = ? ORDER BY p.reference`);
 
   async function store(req, send) {
     const body = await readJson(req);
@@ -132,8 +137,39 @@ function mount(db, { readJson, lookup }) {
     });
   }
 
-  // Claims only /locations and /parts/:reference/location; returns false for any other URL.
+  function handleLocationParts(req, send, segment) {
+    if (req.method !== 'GET') {
+      return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+    }
+    let code;
+    try {
+      code = decodeURIComponent(segment).trim();
+    } catch {
+      return send(400, { error: 'code is not valid URL encoding' });
+    }
+    let parts;
+    try {
+      const location = selectIdStmt.get(codeKey(code));
+      if (location) {
+        parts = selectPartsStmt.all(location.id)
+          .map(({ reference, designation }) => ({ reference, designation }));
+      }
+    } catch (e) {
+      console.error(`could not read the parts of a location, check the locations, part_locations and parts tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the parts of the location' });
+    }
+    if (!parts) return send(404, { error: `location ${code} not found` });
+    send(200, parts);
+  }
+
+  // Claims only /locations, /locations/:code/parts and /parts/:reference/location;
+  // returns false for any other URL.
   function handle(req, send) {
+    const inLocation = PARTS_ROUTE.exec(req.url);
+    if (inLocation) {
+      handleLocationParts(req, send, inLocation[1]);
+      return true;
+    }
     const m = PART_ROUTE.exec(req.url);
     if (m) {
       handlePartLocation(req, send, m[1]);

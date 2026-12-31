@@ -310,13 +310,22 @@ function createServer({ dbPath }) {
   // customers, then sales, before stock: sales references customers, and foreign keys
   // are enforced.
   const customers = require('./customers.js').mount(db, { readJson });
-  const sales = require('./sales.js').mount(db, { readJson, priceToday: prices.priceToday });
+  // stock is mounted later: the arrows read it only when a sale is validated.
+  const sales = require('./sales.js').mount(db, {
+    readJson,
+    priceToday: prices.priceToday,
+    exactQuantity: (partId) => stock.exactQuantity(partId),
+    recordSale: (saleId) => stock.recordSale(saleId),
+  });
+  // Mounted after sales.js, which creates the tables it reads.
+  const bestSellers = require('./best-sellers.js').mount(db);
   const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
   const purchaseOrders = require('./purchase-orders.js')
     .mount(db, (orderId, lines) => stock.recordReceipt(orderId, lines));
   const stock = require('./stock.js').mount(db, lookup);
+  const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
   const stockAdjustments = require('./stock-adjustments.js').mount(db, { lookup, readJson, stock });
   const partEquivalents = require('./part-equivalents.js').mount(db, lookup, prices.priceToday);
@@ -397,6 +406,8 @@ function createServer({ dbPath }) {
     if (locations.handle(req, send)) return;
     if (customers.handle(req, send)) return;
     if (sales.handle(req, send)) return;
+    if (returns.handle(req, send)) return;
+    if (bestSellers.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
