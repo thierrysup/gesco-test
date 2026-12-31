@@ -234,8 +234,8 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
       assert.deepEqual(res.body, { error: `sale ${seg} not found` });
     }
     const returns = await request('GET', '/sales/1/returns');
-    assert.equal(returns.status, 405);
-    assert.equal(returns.allow, 'POST');
+    assert.equal(returns.status, 200);
+    assert.deepEqual(returns.body, []);
   });
 });
 

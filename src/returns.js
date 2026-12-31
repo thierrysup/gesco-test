@@ -1,6 +1,7 @@
 'use strict';
-// Returns of a validated sale: POST /sales/:id/returns. A part is never returned beyond
-// the quantity sold, earlier returns counted. The stock rises through stock.js.
+// Returns of a sale: GET and POST /sales/:id/returns. Only a validated sale takes a return,
+// and a part is never returned beyond the quantity sold, earlier returns counted.
+// The stock rises through stock.js.
 // sales.js creates sale_returns.
 
 const ROUTE = /^\/sales\/([^/?#]+)\/returns(\?.*)?$/;
@@ -30,6 +31,11 @@ function validateReturn(body) {
   return { value: { partReference: partReference.trim(), quantity, reason: reason.trim() } };
 }
 
+// The body of one return, as answered by POST and GET.
+function toReturn({ id, saleId, partReference, quantity, reason, date }) {
+  return { id: Number(id), saleId: Number(saleId), partReference, quantity: Number(quantity), reason, date };
+}
+
 function mount(db, { readJson, recordReturn }) {
   const saleStmt = db.prepare('SELECT status FROM sales WHERE id = ?');
   const partStmt = db.prepare('SELECT id FROM parts WHERE reference = ?');
@@ -37,6 +43,15 @@ function mount(db, { readJson, recordReturn }) {
   const returnedStmt = db.prepare('SELECT quantity FROM sale_returns WHERE sale_line_id = ?');
   const insertStmt = db.prepare(
     'INSERT INTO sale_returns(sale_line_id, quantity, reason, created_at) VALUES (?, ?, ?, ?)');
+
+  const listStmt = db.prepare(`
+    SELECT r.id, l.sale_id AS saleId, p.reference AS partReference, r.quantity, r.reason,
+      r.created_at AS date
+    FROM sale_returns r
+    JOIN sale_lines l ON l.id = r.sale_line_id
+    JOIN parts p ON p.id = l.part_id
+    WHERE l.sale_id = ?
+    ORDER BY r.id`);
 
   // Checks everything before the first write. Runs inside the caller's transaction.
   function store(saleId, { partReference, quantity, reason }) {
@@ -59,12 +74,26 @@ function mount(db, { readJson, recordReturn }) {
     const date = new Date().toISOString();
     const id = Number(insertStmt.run(line.id, quantity, reason, date).lastInsertRowid);
     recordReturn(id);
-    return { id, saleId, partReference, quantity, reason, date };
+    return toReturn({ id, saleId, partReference, quantity, reason, date });
   }
 
+  const isSaleId = (seg) => /^[1-9][0-9]*$/.test(seg);
+
   // seg is one raw URL segment.
+  function list(send, seg) {
+    let rows;
+    try {
+      if (!isSaleId(seg) || !saleStmt.get(Number(seg))) return send(404, { error: `sale ${seg} not found` });
+      rows = listStmt.all(Number(seg));
+    } catch (e) {
+      console.error(`could not read the returns, check the sale_returns table in the database: ${e.message}`);
+      return send(500, { error: 'could not read the returns' });
+    }
+    send(200, rows.map(toReturn));
+  }
+
   async function create(req, send, seg) {
-    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, { error: `sale ${seg} not found` });
+    if (!isSaleId(seg)) return send(404, { error: `sale ${seg} not found` });
     const body = await readJson(req);
     if (body.error) return send(400, { error: body.error });
     const v = validateReturn(body.value);
@@ -90,10 +119,12 @@ function mount(db, { readJson, recordReturn }) {
   function handle(req, send) {
     const m = ROUTE.exec(req.url);
     if (!m) return false;
-    if (req.method !== 'POST') {
-      send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-    } else {
+    if (req.method === 'GET') {
+      list(send, m[1]);
+    } else if (req.method === 'POST') {
       create(req, send, m[1]);
+    } else {
+      send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
     }
     return true;
   }
