@@ -234,8 +234,8 @@ test('R9: wrong methods, unknown sales and other URLs', async () => {
       assert.deepEqual(res.body, { error: `sale ${seg} not found` });
     }
     const returns = await request('GET', '/sales/1/returns');
-    assert.equal(returns.status, 404);
-    assert.deepEqual(returns.body, { error: 'not found' });
+    assert.equal(returns.status, 405);
+    assert.equal(returns.allow, 'POST');
   });
 });
 
@@ -313,6 +313,8 @@ test('R18: an unreadable store answers 500, logs the cause and keeps serving', a
       assert.deepEqual(res.body, { error: 'could not read the sales summary' });
     }
     assert.match(log.mock.calls[0].arguments[0], /could not read the sales summary.*no such table/);
+  });
+});
 // R11: POST /sales/:id/cancel
 test('R11: a draft sale is cancelled without any stock movement', async () => {
   const dbPath = tmpDb();
@@ -373,6 +375,8 @@ test('R11: cancelling an unknown sale answers 404, another method 405', async ()
     assert.equal(res.status, 405);
     assert.equal(res.allow, 'POST');
     assert.equal((await request('GET', '/sales/1')).body.status, 'BROUILLON');
+  });
+});
 const byStatus = (status) => `/sales?status=${encodeURIComponent(status)}`;
 
 test('R12: with no sale the list is empty, filtered or not', async () => {
@@ -448,9 +452,6 @@ test('R12: a failed read of the list answers 500', async (t) => {
 });
 
 // R17: statuses are written by SQL, the history only reads them.
-function setStatus(dbPath, id, status) {
-  withDb(dbPath, (db) => db.prepare('UPDATE sales SET status = ? WHERE id = ?').run(status, id));
-}
 async function addCustomer(request, name, phone) {
   const res = await request('POST', '/customers', { name, phone, city: 'Douala' });
   assert.equal(res.status, 201);
