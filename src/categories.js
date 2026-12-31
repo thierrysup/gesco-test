@@ -1,9 +1,11 @@
 'use strict';
 // Part categories: POST /categories records one, GET /categories lists them by name,
-// PUT and GET /parts/:reference/category set and read the category of a part.
+// PUT and GET /parts/:reference/category set and read the category of a part,
+// GET /categories/:id/parts lists the parts of a category.
 
 const ROUTE = /^\/categories(\?.*)?$/;
 const PART_ROUTE = /^\/parts\/([^/?#]+)\/category(\?.*)?$/;
+const PARTS_ROUTE = /^\/categories\/([^/?#]+)\/parts(\?.*)?$/;
 
 // The uniqueness key of a name. SQLite's NOCASE only folds ASCII letters, so the key
 // is folded here: 'Éclairage', 'éclairage' and their decomposed forms collide.
@@ -28,6 +30,10 @@ function mount(db, { readJson, lookup }) {
     FROM part_categories pc JOIN categories c ON c.id = pc.category_id WHERE pc.part_id = ?`);
   const storeStmt = db.prepare(`INSERT INTO part_categories(part_id, category_id) VALUES (?, ?)
     ON CONFLICT(part_id) DO UPDATE SET category_id = excluded.category_id`);
+
+  const listPartsStmt = db.prepare(`SELECT p.reference, p.designation
+    FROM part_categories pc JOIN parts p ON p.id = pc.part_id
+    WHERE pc.category_id = ? ORDER BY p.reference`);
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -123,11 +129,35 @@ function mount(db, { readJson, lookup }) {
     });
   }
 
-  // Claims only /categories and /parts/:reference/category; returns false for any other URL.
+  // segment is the id as written in the URL: only a plain positive integer names a category.
+  function listParts(send, segment) {
+    const id = Number(segment);
+    let parts;
+    try {
+      if (/^[1-9][0-9]*$/.test(segment) && Number.isSafeInteger(id) && selectStmt.get(id)) {
+        parts = listPartsStmt.all(id)
+          .map(({ reference, designation }) => ({ reference, designation }));
+      }
+    } catch (e) {
+      console.error(`could not read the parts of category ${segment}, check the categories, part_categories and parts tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the parts of the category, try again' });
+    }
+    if (!parts) return send(404, { error: `category ${segment} not found` });
+    send(200, parts);
+  }
+
+  // Claims only /categories, /categories/:id/parts and /parts/:reference/category;
+  // returns false for any other URL.
   function handle(req, send) {
     const m = PART_ROUTE.exec(req.url);
     if (m) {
       handlePart(req, send, m[1]);
+      return true;
+    }
+    const listed = PARTS_ROUTE.exec(req.url);
+    if (listed) {
+      if (req.method === 'GET') listParts(send, listed[1]);
+      else send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       return true;
     }
     if (!ROUTE.test(req.url)) return false;
