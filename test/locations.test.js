@@ -297,3 +297,108 @@ test('R4: a storage failure answers 500, logs the cause and leaves no transactio
     } finally { other.close(); }
   });
 });
+
+async function createNamedPart(api, reference, designation) {
+  const res = await request('POST', new URL('/parts', api.url).href,
+    JSON.stringify({ reference, designation, price: 12.5 }));
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+}
+
+// segment is put in the URL as given: the caller encodes it.
+function locationPartsUrl(api, segment, query = '') {
+  return `${api.url}/${segment}/parts${query}`;
+}
+
+async function expectParts(api, segment, expected, query = '') {
+  const res = await request('GET', locationPartsUrl(api, segment, query));
+  assert.deepEqual([res.status, res.body], [200, expected]);
+}
+
+test('R5: the parts of a location are listed by reference, with two fields each', async () => {
+  await withServer(tmpDb(), async (api) => {
+    await expectStored(api, 'A1', 'Bac');
+    await expectStored(api, 'B2', 'Rack');
+    for (const reference of ['b1', 'É1', 'A2', 'A10', 'ELSEWHERE', 'NOWHERE']) {
+      await createNamedPart(api, reference, `Pièce ${reference}`);
+    }
+    for (const reference of ['b1', 'É1', 'A2', 'A10']) await expectPut(api, reference, 'A1', BAC);
+    await expectPut(api, 'ELSEWHERE', 'B2', RACK);
+    const expected = ['A10', 'A2', 'b1', 'É1']
+      .map((reference) => ({ reference, designation: `Pièce ${reference}` }));
+    await expectParts(api, 'A1', expected);
+    await expectParts(api, 'A1', expected, '?x=1');
+  });
+});
+
+test('R5: an empty location answers []', async () => {
+  await withServer(tmpDb(), async (api) => {
+    await expectStored(api, 'A1', 'Bac');
+    await expectParts(api, 'A1', []);
+  });
+});
+
+test('R5: the code in the URL is matched ignoring case, spaces and accented form', async () => {
+  await withServer(tmpDb(), async (api) => {
+    const code = 'É-1'.normalize('NFC');
+    await createNamedPart(api, 'P1', 'Filtre');
+    await expectStored(api, code, 'Étagère');
+    await expectPut(api, 'P1', code, { code, label: 'Étagère' });
+    for (const again of [code, 'é-1'.normalize('NFC'), code.normalize('NFD'), ` ${code} `]) {
+      await expectParts(api, encodeURIComponent(again), [{ reference: 'P1', designation: 'Filtre' }]);
+    }
+  });
+});
+
+test('R5: a moved part leaves the first location and appears in the second', async () => {
+  await withServer(tmpDb(), async (api) => {
+    await createNamedPart(api, 'P1', 'Filtre');
+    await expectStored(api, 'A1', 'Bac');
+    await expectStored(api, 'B2', 'Rack');
+    const listed = [{ reference: 'P1', designation: 'Filtre' }];
+    await expectPut(api, 'P1', 'A1', BAC);
+    await expectParts(api, 'A1', listed);
+    await expectParts(api, 'B2', []);
+    await expectPut(api, 'P1', 'B2', RACK);
+    await expectParts(api, 'A1', []);
+    await expectParts(api, 'B2', listed);
+  });
+});
+
+test('R5: an unknown location answers 404 naming it', async () => {
+  await withServer(tmpDb(), async (api) => {
+    await expectStored(api, 'A1', 'Bac');
+    const res = await request('GET', locationPartsUrl(api, '%20Z9%20'));
+    assert.deepEqual([res.status, res.body], [404, { error: 'location Z9 not found' }]);
+  });
+});
+
+test('R5: a code with invalid URL encoding answers 400', async () => {
+  await withServer(tmpDb(), async (api) => {
+    const res = await request('GET', locationPartsUrl(api, '%E0%A4%A'));
+    assert.deepEqual([res.status, res.body], [400, { error: 'code is not valid URL encoding' }]);
+  });
+});
+
+test('R5: another method on the parts of a location answers 405 with Allow', async () => {
+  await withServer(tmpDb(), async (api) => {
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      assert.deepEqual(await request(method, locationPartsUrl(api, 'A1')),
+        { status: 405, body: { error: 'method not allowed, use GET' }, allow: 'GET' });
+    }
+  });
+});
+
+test('R5: a storage failure answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (api) => {
+    await expectStored(api, 'A1', 'Bac');
+    const db = new DatabaseSync(dbPath);
+    try { db.exec('DROP TABLE part_locations'); } finally { db.close(); }
+    const res = await request('GET', locationPartsUrl(api, 'A1'));
+    assert.deepEqual([res.status, res.body],
+      [500, { error: 'could not read the parts of the location' }]);
+    assert.equal(log.mock.callCount(), 1);
+    assert.match(log.mock.calls[0].arguments[0], /check the locations, part_locations and parts/);
+  });
+});
