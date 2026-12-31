@@ -320,6 +320,7 @@ function createServer({ dbPath }) {
     listModels: partModels.list,
     listEquivalents: partEquivalents.list,
   });
+  const categories = require('./categories.js').mount(db, { readJson, lookup });
 
   // POST /equivalences (exact URL).
   async function handleEquivalences(req, send) {
@@ -387,6 +388,7 @@ function createServer({ dbPath }) {
     if (stockAdjustments.handle(req, send)) return;
     if (reorder.handle(req, send)) return;
     if (unsuppliedParts.handle(req, send)) return;
+    if (categories.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
