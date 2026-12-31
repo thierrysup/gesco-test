@@ -104,7 +104,7 @@ test('R1: an unknown customer id answers 404', async () => {
 test('R1: a wrong method on a customer route answers 405 with Allow', async () => {
   await withServer(tmpDb(), async (request) => {
     for (const [method, url, allow] of [
-      ['GET', '/customers', 'POST'], ['PUT', '/customers', 'POST'], ['DELETE', '/customers', 'POST'],
+      ['PUT', '/customers', 'GET, POST'], ['DELETE', '/customers', 'GET, POST'],
       ['POST', '/customers/1', 'GET'], ['DELETE', '/customers/1', 'GET'],
     ]) {
       const res = await request(method, url);
@@ -138,5 +138,88 @@ test('R1: a storage failure answers 500 and logs the cause', async (t) => {
     assert.equal(lines.length, 2);
     assert.match(lines[0], /^could not store the customer, check .*no such table/);
     assert.match(lines[1], /^could not read the customer, check .*no such table/);
+  });
+});
+
+// Creates one customer per [name, city], each with its own phone, and returns them as answered.
+async function createAll(request, entries) {
+  const created = [];
+  for (const [i, [name, city]] of entries.entries()) {
+    const res = await request('POST', '/customers', { name, phone: `69900000${i}`, city });
+    assert.equal(res.status, 201, name);
+    created.push(res.body);
+  }
+  return created;
+}
+
+test('R2: the list of an empty database is empty', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const res = await request('GET', '/customers');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, []);
+  });
+});
+
+test('R2: customers are listed by name in French order', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const [zoe, alice, emile, bruno] = await createAll(request,
+      [['Zoé', 'Douala'], ['alice', 'Yaoundé'], ['Émile', 'Douala'], ['Bruno', 'Bafoussam']]);
+    const res = await request('GET', '/customers');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, [alice, bruno, emile, zoe]);
+  });
+});
+
+test('R2: customers of the same name are listed by ascending id', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await createAll(request, [['Paul', 'Douala'], ['Paul', 'Douala'], ['Paul', 'Douala']]);
+    // Rows are read in id order by default: make the store return them backwards.
+    withDb(dbPath, (db) => db.exec('CREATE INDEX customers_back ON customers(id DESC, name, phone, city)'));
+    const res = await request('GET', '/customers');
+    assert.deepEqual(res.body.map((c) => c.id), [1, 2, 3]);
+  });
+});
+
+test('R2: the city filter ignores case, accent composition and surrounding spaces', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const [zoe, alice] = await createAll(request, [
+      ['Zoé', 'Édéa'], ['alice', 'Édéa'.normalize('NFD')], ['Bruno', 'Edea'], ['Chantal', 'Édéa Nord'],
+    ]);
+    for (const city of ['Édéa', 'édéa', 'ÉDÉA', 'édéa'.normalize('NFD'), '  Édéa ']) {
+      const res = await request('GET', `/customers?city=${encodeURIComponent(city)}`);
+      assert.equal(res.status, 200, city);
+      assert.deepEqual(res.body, [alice, zoe], city);
+    }
+    for (const city of ['Kribi', 'Éd']) {
+      const res = await request('GET', `/customers?city=${encodeURIComponent(city)}`);
+      assert.equal(res.status, 200, city);
+      assert.deepEqual(res.body, [], city);
+    }
+  });
+});
+
+test('R2: an empty city answers 400, a query without city is not claimed', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const url of ['/customers?city=', '/customers?city=%20%20']) {
+      const res = await request('GET', url);
+      assert.equal(res.status, 400, url);
+      assert.match(res.body.error, /^city /, url);
+    }
+    const res = await request('GET', '/customers?town=Douala');
+    assert.equal(res.status, 404);
+    assert.equal(res.body.error, 'not found');
+  });
+});
+
+test('R2: a storage failure on the list answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    withDb(dbPath, (db) => db.exec('DROP TABLE customers'));
+    const res = await request('GET', '/customers');
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not list the customers');
+    assert.match(log.mock.calls[0].arguments[0], /^could not list the customers, check .*no such table/);
   });
 });
