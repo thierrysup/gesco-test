@@ -345,3 +345,214 @@ test('R8: receiving a model line creates no movement', async () => {
     assert.deepEqual(rows(), [{ line_id: a, quantity: 4 }]);
   });
 });
+
+// The ledger as the previous versions left it. Keep both literal: a table made by the
+// current code is not rebuilt.
+const BEFORE_SALES = `CREATE TABLE stock_movements(
+    id INTEGER PRIMARY KEY,
+    part_id INTEGER NOT NULL REFERENCES parts(id),
+    type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    order_id INTEGER REFERENCES purchase_orders(id),
+    line_id INTEGER REFERENCES purchase_order_lines(id),
+    recorded_at TEXT,
+    adjustment_id INTEGER UNIQUE REFERENCES stock_adjustments(id),
+    CHECK((type = 'RECEPTION' AND quantity > 0
+        AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL)
+      OR (type = 'AJUSTEMENT' AND quantity <> 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL)))`;
+const BEFORE_ADJUSTMENTS = `CREATE TABLE stock_movements(
+    id INTEGER PRIMARY KEY,
+    part_id INTEGER NOT NULL REFERENCES parts(id),
+    type TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    order_id INTEGER NOT NULL REFERENCES purchase_orders(id),
+    line_id INTEGER NOT NULL REFERENCES purchase_order_lines(id),
+    recorded_at TEXT)`;
+const LEDGER_OBJECTS = `CREATE INDEX stock_movements_part ON stock_movements(part_id);
+  CREATE TRIGGER stock_movements_no_update BEFORE UPDATE ON stock_movements
+    BEGIN SELECT RAISE(ABORT, 'a stock movement is never changed'); END;
+  CREATE TRIGGER stock_movements_no_delete BEFORE DELETE ON stock_movements
+    BEGIN SELECT RAISE(ABORT, 'a stock movement is never deleted'); END;`;
+
+const movementRows = (dbPath, columns = '*') => all(dbPath, `SELECT ${columns} FROM stock_movements ORDER BY id`);
+const ledgerObjects = (dbPath) => all(dbPath, `SELECT type, name, sql FROM sqlite_master
+  WHERE tbl_name IN ('stock_movements', 'rebuilt_movements') AND name NOT LIKE 'sqlite_%' ORDER BY name`);
+
+// Parts A (id 1) and B (id 2), one received order line of A, a validated sale 1 with
+// lines 1 (A) and 2 (B), a draft sale 2 with line 3, a validated sale 3 without lines,
+// returns 1 and 2 on line 1. No movement.
+async function salesDatabase() {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (api) => {
+    await api.addPart('A');
+    await api.addPart('B');
+    await api.sentOrder(await api.addSupplier(), [partLine('A', 100)]);
+  });
+  exec(dbPath, `
+    INSERT INTO customers VALUES (1, 'Client', '600000000', '600000000', 'Douala');
+    INSERT INTO sales VALUES (1, 1, 'VALIDÉE'), (2, 1, 'BROUILLON'), (3, 1, 'VALIDÉE');
+    INSERT INTO sale_lines VALUES (1, 1, 1, 5, 450), (2, 1, 2, 3, 450), (3, 2, 1, 1, 450);
+    INSERT INTO sale_returns VALUES (1, 1, 2, 'Défaut', '2026-03-01T08:00:00.000Z'),
+      (2, 1, 1, 'Erreur', '2026-03-02T08:00:00.000Z');`);
+  return dbPath;
+}
+
+// The stock module on its own connection: no route records sales or returns yet.
+function withStock(dbPath, fn) {
+  return withDb(dbPath, (db) => fn(require('../src/stock.js').mount(db, () => {}), db));
+}
+
+// Replaces the ledger by an older one, with receipts, gaps between the ids and, when
+// the old table knows them, an adjustment. Returns the old columns and rows.
+function oldLedger(dbPath, schema) {
+  const adjusted = schema === BEFORE_SALES;
+  exec(dbPath, `DROP TABLE stock_movements; ${schema}; ${LEDGER_OBJECTS}
+    UPDATE purchase_order_lines SET received_quantity = 11 WHERE id = 1;
+    INSERT INTO stock_movements(id, part_id, type, quantity, order_id, line_id, recorded_at)
+      VALUES (2, 1, 'RECEPTION', 4, 1, 1, NULL), (7, 1, 'RECEPTION', 7, 1, 1, '2026-01-15T08:30:00.000Z');`);
+  if (adjusted) {
+    exec(dbPath, `INSERT INTO stock_adjustments VALUES
+        (1, 1, -3, 'CASSE', 'Tombées', 'Paul', 'VALIDE', '2026-01-05T08:00:00.000Z', 'Marie', '2026-01-05T09:00:00.000Z');
+      INSERT INTO stock_movements VALUES (9, 1, 'AJUSTEMENT', -3, NULL, NULL, '2026-01-05T09:00:00.000Z', 1);`);
+  }
+  const columns = all(dbPath, 'PRAGMA table_info(stock_movements)').map((c) => c.name).join(', ');
+  return { columns, rows: movementRows(dbPath, columns) };
+}
+
+for (const [what, schema, quantity] of [
+  ['before the sales', BEFORE_SALES, 8],
+  ['before the adjustments', BEFORE_ADJUSTMENTS, 11],
+]) {
+  test(`S11: a ledger from ${what} keeps its movements through two restarts, then accepts a sale`, async () => {
+    const dbPath = await salesDatabase();
+    const { columns, rows } = oldLedger(dbPath, schema);
+    for (let restart = 1; restart <= 2; restart++) {
+      const stock = await withServer(dbPath, (api) => api.stock('A'));
+      assert.equal(stock.quantity, quantity, `restart ${restart}`);
+      assert.deepEqual(movementRows(dbPath, columns), rows, `restart ${restart}`);
+      assert.deepEqual(all(dbPath, 'SELECT sale_line_id, return_id FROM stock_movements'),
+        rows.map(() => ({ sale_line_id: null, return_id: null })));
+      assert.deepEqual(ledgerObjects(dbPath).map((o) => [o.type, o.name]), [
+        ['table', 'stock_movements'],
+        ['trigger', 'stock_movements_no_delete'],
+        ['trigger', 'stock_movements_no_update'],
+        ['index', 'stock_movements_part'],
+      ]);
+    }
+    assert.throws(() => exec(dbPath, 'UPDATE stock_movements SET quantity = 1 WHERE id = 2'), /never changed/);
+    assert.throws(() => exec(dbPath, 'DELETE FROM stock_movements WHERE id = 2'), /never deleted/);
+    withStock(dbPath, (stock) => stock.recordSale(1));
+    assert.equal((await withServer(dbPath, (api) => api.stock('A'))).quantity, quantity - 5);
+  });
+}
+
+test('S11: a failed rebuild of the ledger from before the sales leaves it intact', async () => {
+  const dbPath = await salesDatabase();
+  oldLedger(dbPath, BEFORE_SALES);
+  exec(dbPath, `PRAGMA ignore_check_constraints = ON;
+    INSERT INTO stock_movements VALUES (20, 1, 'INCONNU', 1, 1, 1, NULL, NULL);`);
+  const before = { rows: movementRows(dbPath), objects: ledgerObjects(dbPath) };
+  assert.throws(() => createServer({ dbPath }), /CHECK constraint failed/);
+  assert.deepEqual({ rows: movementRows(dbPath), objects: ledgerObjects(dbPath) }, before);
+});
+
+test('S11: the ledger accepts a sale and returns, and refuses other shapes', async () => {
+  const dbPath = await salesDatabase();
+  exec(dbPath, `INSERT INTO stock_adjustments VALUES
+    (1, 1, -1, 'VOL', 'Disparue', 'Paul', 'VALIDE', '2026-01-05T08:00:00.000Z', 'Marie', '2026-01-05T09:00:00.000Z')`);
+  const insert = (fields) => {
+    const row = {
+      part_id: 1, type: null, quantity: null, order_id: null, line_id: null,
+      adjustment_id: null, sale_line_id: null, return_id: null, ...fields,
+    };
+    withDb(dbPath, (db) => db.prepare(`INSERT INTO stock_movements(${Object.keys(row).join(', ')})
+      VALUES (${Object.keys(row).map(() => '?').join(', ')})`).run(...Object.values(row)));
+  };
+  const sale = { type: 'VENTE', quantity: -5, sale_line_id: 1 };
+  const back = { type: 'RETOUR', quantity: 2, sale_line_id: 1, return_id: 1 };
+  const receipt = { type: 'RECEPTION', quantity: 1, order_id: 1, line_id: 1 };
+  const adjustment = { type: 'AJUSTEMENT', quantity: -1, adjustment_id: 1 };
+  const others = [{ order_id: 1 }, { line_id: 1 }, { adjustment_id: 1 }];
+  const refused = [
+    { ...sale, quantity: 0 }, { ...sale, quantity: 5 }, { ...sale, sale_line_id: null }, { ...sale, return_id: 1 },
+    ...others.map((o) => ({ ...sale, ...o })),
+    { ...back, quantity: 0 }, { ...back, quantity: -2 }, { ...back, sale_line_id: null }, { ...back, return_id: null },
+    ...others.map((o) => ({ ...back, ...o })),
+    { ...receipt, sale_line_id: 1 }, { ...receipt, return_id: 1 },
+    { ...adjustment, sale_line_id: 1 }, { ...adjustment, return_id: 1 },
+  ];
+  for (const fields of refused) {
+    assert.throws(() => insert(fields), /CHECK constraint failed/, JSON.stringify(fields));
+  }
+  insert(sale);
+  insert(back);
+  insert({ ...back, quantity: 1, return_id: 2 });
+  assert.throws(() => insert(back), /UNIQUE constraint failed/);
+  assert.equal(countMovements(dbPath), 3);
+});
+
+test('S11: recordSale takes out each line of a validated sale, inside the caller\'s transaction', async () => {
+  const dbPath = await salesDatabase();
+  withStock(dbPath, (stock, db) => {
+    for (const saleId of [2, 3, 99]) {
+      assert.throws(() => stock.recordSale(saleId), new RegExp(`sale ${saleId}: no stock movement`));
+    }
+    db.exec('BEGIN');
+    stock.recordSale(1);
+    db.exec('ROLLBACK');
+    assert.equal(countMovements(dbPath), 0);
+    const before = Date.now();
+    stock.recordSale(1);
+    for (const { recorded_at: date } of movementRows(dbPath)) {
+      assertUtcDate(date);
+      assert.ok(Date.parse(date) >= before && Date.parse(date) <= Date.now(), date);
+    }
+  });
+  assert.deepEqual(movementRows(dbPath, 'part_id, type, quantity, sale_line_id, return_id'), [
+    { part_id: 1, type: 'VENTE', quantity: -5, sale_line_id: 1, return_id: null },
+    { part_id: 2, type: 'VENTE', quantity: -3, sale_line_id: 2, return_id: null },
+  ]);
+});
+
+test('S11: recordReturn puts a stored return back once, inside the caller\'s transaction', async () => {
+  const dbPath = await salesDatabase();
+  withStock(dbPath, (stock, db) => {
+    assert.throws(() => stock.recordReturn(99), /sale return 99 not found/);
+    db.exec('BEGIN');
+    stock.recordReturn(1);
+    db.exec('ROLLBACK');
+    assert.equal(countMovements(dbPath), 0);
+    stock.recordReturn(1);
+    assert.throws(() => stock.recordReturn(1), /UNIQUE constraint failed/);
+  });
+  assert.deepEqual(movementRows(dbPath, 'part_id, type, quantity, sale_line_id, return_id, recorded_at'), [
+    { part_id: 1, type: 'RETOUR', quantity: 2, sale_line_id: 1, return_id: 1, recorded_at: '2026-03-01T08:00:00.000Z' },
+  ]);
+});
+
+// Added one by one as Numbers, these movements give ...989; exactly, ...990.
+test('S11: the stock shows sales and returns with their sale, and adds them exactly', async () => {
+  const max = 9007199254740991;
+  const dbPath = await salesDatabase();
+  exec(dbPath, `UPDATE purchase_order_lines SET received_quantity = ${max} WHERE id = 1;
+    INSERT INTO stock_movements(part_id, type, quantity, order_id, line_id, recorded_at)
+      VALUES (1, 'RECEPTION', ${max - 2}, 1, 1, NULL), (1, 'RECEPTION', 2, 1, 1, NULL),
+        (1, 'RECEPTION', 2, 1, 1, NULL);`);
+  withStock(dbPath, (stock) => {
+    stock.recordSale(1);
+    stock.recordReturn(1);
+  });
+  const body = await withServer(dbPath, (api) => api.stock('A'));
+  // max - 2 + 2 + 2 - 5 + 2
+  assert.equal(body.quantity, max - 1);
+  const [r1, , , sold, returned] = body.movements;
+  assert.deepEqual(r1, { id: r1.id, type: 'RECEPTION', quantity: max - 2, orderId: 1, lineId: 1, date: null });
+  assert.deepEqual(sold, {
+    id: sold.id, type: 'VENTE', quantity: -5, orderId: null, lineId: null, date: sold.date, saleId: 1, saleLineId: 1,
+  });
+  assert.deepEqual(returned, {
+    id: returned.id, type: 'RETOUR', quantity: 2, orderId: null, lineId: null,
+    date: '2026-03-01T08:00:00.000Z', saleId: 1, saleLineId: 1,
+  });
+});
