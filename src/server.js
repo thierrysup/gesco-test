@@ -311,6 +311,7 @@ function createServer({ dbPath }) {
   // are enforced.
   const customers = require('./customers.js').mount(db, { readJson });
   const sales = require('./sales.js').mount(db, { readJson, priceToday: prices.priceToday });
+  const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
   const purchaseOrders = require('./purchase-orders.js')
@@ -324,6 +325,7 @@ function createServer({ dbPath }) {
     listModels: partModels.list,
     listEquivalents: partEquivalents.list,
   });
+  const categories = require('./categories.js').mount(db, { readJson, lookup });
 
   // POST /equivalences (exact URL).
   async function handleEquivalences(req, send) {
@@ -391,6 +393,8 @@ function createServer({ dbPath }) {
     if (stockAdjustments.handle(req, send)) return;
     if (reorder.handle(req, send)) return;
     if (unsuppliedParts.handle(req, send)) return;
+    if (categories.handle(req, send)) return;
+    if (locations.handle(req, send)) return;
     if (customers.handle(req, send)) return;
     if (sales.handle(req, send)) return;
     if (partList.handle(req, send)) return;
