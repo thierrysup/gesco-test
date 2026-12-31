@@ -1,11 +1,13 @@
 'use strict';
 // Sales: record a draft sale and read it back with its total. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft.
+// in force on the day of the sale. No stock is moved by a draft. The summary counts the
+// sales per status and adds up the amount of the validated ones.
 
-// Only these two routes: /sales/:id/... belongs to other modules.
+// Only these routes: /sales/:id/... belongs to other modules.
 const COLLECTION = /^\/sales(?:\?.*)?$/;
 const ITEM = /^\/sales\/([^/?#]+)$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
+const STATUSES = ['BROUILLON', 'VALIDÉE', 'ANNULÉE'];
 
 // A refusal decided inside the transaction, answered after the rollback.
 class Refusal extends Error {
@@ -141,13 +143,48 @@ function mount(db, { readJson, priceToday }) {
     send(200, sale);
   }
 
-  // Claims only /sales and /sales/:id; returns false for any other URL.
+  const countByStatusStmt = db.prepare('SELECT status, COUNT(*) AS n FROM sales GROUP BY status');
+  // Not summed in SQL: a SUM of large amounts can overflow.
+  const validatedLinesStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
+    FROM sale_lines l JOIN sales s ON s.id = l.sale_id WHERE s.status = 'VALIDÉE'`);
+
+  // Number of sales, in total and per status, zeros included, and the gross amount of
+  // the validated ones: returns are not deducted.
+  function summary(send) {
+    let total = 0;
+    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    let cents = 0n;
+    try {
+      for (const { status, n } of countByStatusStmt.all()) {
+        byStatus[status] = Number(n);
+        total += Number(n);
+      }
+      for (const l of validatedLinesStmt.all()) {
+        cents += BigInt(l.quantity) * BigInt(l.unit_price_cents);
+      }
+    } catch (e) {
+      console.error(`could not read the sales summary, check the sales and sale_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the sales summary' });
+    }
+    send(200, { total, byStatus, validatedTotal: Number(cents) / 100 });
+  }
+
+  // Claims only /sales, /sales/summary and /sales/:id; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         create(req, send);
+      }
+      return true;
+    }
+    // Before the /:id pattern, which would read "summary" as a sale number.
+    if (req.url === '/sales/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       }
       return true;
     }
