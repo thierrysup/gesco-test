@@ -2,24 +2,14 @@
 // Sales: record a draft sale and read it back with its total. Each line keeps the price
 // in force on the day of the sale. No stock is moved by a draft. The summary counts the
 // sales per status and adds up the amount of the validated ones.
-
-// Only these routes: /sales/:id/... belongs to other modules.
-// in force on the day of the sale. No stock is moved by a draft, nor by its cancellation.
+//
+// Also lists the sales and a customer's sales history with the total of the validated ones.
+// Cancelling a draft moves no stock either.
 
 // Only these routes: any other /sales/:id/... belongs to other modules.
 const COLLECTION = /^\/sales(?:\?.*)?$/;
 const ITEM = /^\/sales\/([^/?#]+)$/;
 const CANCEL = /^\/sales\/([^/?#]+)\/cancel$/;
-// Sales: record a draft sale, read it back with its total, and list the sales. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft.
-
-// Sales: record a draft sale and read it back with its total. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft. Also a customer's sales
-// history with the total of the validated ones.
-
-// Only these routes under /sales: any other /sales/:id/... belongs to other modules.
-const COLLECTION = /^\/sales(?:\?.*)?$/;
-const ITEM = /^\/sales\/([^/?#]+)$/;
 const VALIDATION = /^\/sales\/([^/?#]+)\/validate(\?.*)?$/;
 const HISTORY = /^\/customers\/([^/?#]+)\/sales(?:\?.*)?$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
@@ -236,7 +226,6 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     send(200, { total, byStatus, validatedTotal: Number(cents) / 100 });
   }
 
-  // Claims only /sales, /sales/summary and /sales/:id; returns false for any other URL.
   // One conditional UPDATE: the WHERE clause holds the rule, so only a draft is cancelled.
   const cancelStmt = db.prepare("UPDATE sales SET status = 'ANNULÉE' WHERE id = ? AND status = 'BROUILLON'");
 
@@ -259,7 +248,6 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     send(200, sale);
   }
 
-  // Claims only /sales, /sales/:id and /sales/:id/cancel; returns false for any other URL.
   // Every sale, or those in the given status, by number, each with the body of the single read.
   function list(send, status) {
     let sales;
@@ -273,11 +261,9 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     send(200, sales);
   }
 
-  // Claims only /sales and /sales/:id; returns false for any other URL, and for a GET
-  // on /sales with a query that has no status.
   const customerSalesStmt = db.prepare('SELECT id FROM sales WHERE customer_id = ? ORDER BY id');
   // Gross amounts: returns are not deducted.
-  const validatedLinesStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
+  const customerValidatedStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
     FROM sale_lines l JOIN sales s ON s.id = l.sale_id WHERE s.customer_id = ? AND s.status = 'VALIDÉE'`);
 
   // null for an unknown customer. Runs inside the caller's transaction.
@@ -286,7 +272,7 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     const sales = customerSalesStmt.all(customerId).map((row) => readSale(row.id));
     // Summed in cents from the lines: adding the euro totals would drift.
     let total = 0n;
-    for (const l of validatedLinesStmt.all(customerId)) {
+    for (const l of customerValidatedStmt.all(customerId)) {
       total += BigInt(l.quantity) * BigInt(l.unit_price_cents);
     }
     return { customerId, sales, validatedTotal: Number(total) / 100 };
@@ -311,8 +297,9 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     send(200, found);
   }
 
-  // Claims only /sales, /sales/:id, /sales/:id/validate and /customers/:id/sales; returns
-  // false for any other URL.
+  // Claims only /sales, /sales/summary, /sales/:id, /sales/:id/validate, /sales/:id/cancel
+  // and /customers/:id/sales; returns false for any other URL, and for a GET on /sales
+  // with a query that has no status.
   function handle(req, send) {
     const h = HISTORY.exec(req.url);
     if (h) {
@@ -348,6 +335,9 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         validate(send, v[1]);
+      }
+      return true;
+    }
     const c = CANCEL.exec(req.url);
     if (c) {
       if (req.method !== 'POST') {
