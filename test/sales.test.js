@@ -310,5 +310,83 @@ test('R12: a failed read of the list answers 500', async (t) => {
     assert.equal(res.status, 500);
     assert.deepEqual(res.body, { error: 'could not read the sales' });
     assert.match(log.mock.calls[0].arguments[0], /could not read the sales, check/);
+// R17: statuses are written by SQL, the history only reads them.
+function setStatus(dbPath, id, status) {
+  withDb(dbPath, (db) => db.prepare('UPDATE sales SET status = ? WHERE id = ?').run(status, id));
+}
+async function addCustomer(request, name, phone) {
+  const res = await request('POST', '/customers', { name, phone, city: 'Douala' });
+  assert.equal(res.status, 201);
+  return res.body.id;
+}
+async function addSale(request, customerId, ...lines) {
+  const res = await request('POST', '/sales', { ...sale(...lines), customerId });
+  assert.equal(res.status, 201);
+  return res.body.id;
+}
+
+test('R17: the history lists every sale of the customer and totals the validated ones only', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const other = await addCustomer(request, 'Bello', '677000000');
+    await addSale(request, 1, ['A', 1]);
+    await addSale(request, 1, ['B', 5]);
+    await addSale(request, other, ['B', 7]);
+    await addSale(request, 1, ['B', 1]);
+    await addSale(request, 1, ['A', 9]);
+    for (const [id, status] of [[1, 'VALIDÉE'], [3, 'VALIDÉE'], [4, 'VALIDÉE'], [5, 'ANNULÉE']]) {
+      setStatus(dbPath, id, status);
+    }
+    const sales = [];
+    for (const id of [1, 2, 4, 5]) sales.push((await request('GET', `/sales/${id}`)).body);
+    const res = await request('GET', '/customers/1/sales');
+    assert.equal(res.status, 200);
+    // 0.1 + 0.2: a sum of the euro totals would give 0.30000000000000004.
+    assert.deepEqual(res.body, { customerId: 1, sales, validatedTotal: 0.3 });
+  });
+});
+
+test('R17: no sale gives an empty history, no validated sale a total of 0', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    const other = await addCustomer(request, 'Bello', '677000000');
+    await addSale(request, 1, ['A', 2]);
+    const none = await request('GET', `/customers/${other}/sales`);
+    assert.equal(none.status, 200);
+    assert.deepEqual(none.body, { customerId: other, sales: [], validatedTotal: 0 });
+    const draft = await request('GET', '/customers/1/sales');
+    assert.equal(draft.status, 200);
+    assert.deepEqual(draft.body,
+      { customerId: 1, sales: [(await request('GET', '/sales/1')).body], validatedTotal: 0 });
+  });
+});
+
+test('R17: an unknown customer answers 404, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    for (const seg of ['999', 'abc', '0']) {
+      const res = await request('GET', `/customers/${seg}/sales`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `customer ${seg} not found` });
+    }
+    for (const method of ['POST', 'DELETE']) {
+      const res = await request(method, '/customers/1/sales');
+      assert.equal(res.status, 405, method);
+      assert.equal(res.allow, 'GET');
+    }
+  });
+});
+
+test('R17: a read failure answers 500 and leaves no transaction open', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    withDb(dbPath, (db) => db.exec('DROP TABLE sale_lines'));
+    const res = await request('GET', '/customers/1/sales');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not read the sales' });
+    // A transaction left open would make the next BEGIN fail with a 500.
+    assert.equal((await request('GET', '/customers/999/sales')).status, 404);
   });
 });
