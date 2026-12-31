@@ -1,10 +1,12 @@
 'use strict';
 // Sales: record a draft sale and read it back with its total. Each line keeps the price
-// in force on the day of the sale. No stock is moved by a draft.
+// in force on the day of the sale. No stock is moved by a draft. Also a customer's sales
+// history with the total of the validated ones.
 
-// Only these two routes: /sales/:id/... belongs to other modules.
+// Only these two routes under /sales: /sales/:id/... belongs to other modules.
 const COLLECTION = /^\/sales(?:\?.*)?$/;
 const ITEM = /^\/sales\/([^/?#]+)$/;
+const HISTORY = /^\/customers\/([^/?#]+)\/sales(?:\?.*)?$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 
 // A refusal decided inside the transaction, answered after the rollback.
@@ -141,8 +143,53 @@ function mount(db, { readJson, priceToday }) {
     send(200, sale);
   }
 
-  // Claims only /sales and /sales/:id; returns false for any other URL.
+  const customerSalesStmt = db.prepare('SELECT id FROM sales WHERE customer_id = ? ORDER BY id');
+  // Gross amounts: returns are not deducted.
+  const validatedLinesStmt = db.prepare(`SELECT l.quantity, l.unit_price_cents
+    FROM sale_lines l JOIN sales s ON s.id = l.sale_id WHERE s.customer_id = ? AND s.status = 'VALIDÉE'`);
+
+  // null for an unknown customer. Runs inside the caller's transaction.
+  function readHistory(customerId) {
+    if (!customerStmt.get(customerId)) return null;
+    const sales = customerSalesStmt.all(customerId).map((row) => readSale(row.id));
+    // Summed in cents from the lines: adding the euro totals would drift.
+    let total = 0n;
+    for (const l of validatedLinesStmt.all(customerId)) {
+      total += BigInt(l.quantity) * BigInt(l.unit_price_cents);
+    }
+    return { customerId, sales, validatedTotal: Number(total) / 100 };
+  }
+
+  // seg is one raw URL segment.
+  function history(send, seg) {
+    const notFound = { error: `customer ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let found;
+    try {
+      // One read transaction: the history and the total cannot disagree if another process writes.
+      db.exec('BEGIN');
+      found = readHistory(Number(seg));
+      db.exec('COMMIT');
+    } catch (e) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      console.error(`could not read the sales, check the customers, sales and sale_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the sales' });
+    }
+    if (!found) return send(404, notFound);
+    send(200, found);
+  }
+
+  // Claims only /sales, /sales/:id and /customers/:id/sales; returns false for any other URL.
   function handle(req, send) {
+    const h = HISTORY.exec(req.url);
+    if (h) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        history(send, h[1]);
+      }
+      return true;
+    }
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
