@@ -172,3 +172,78 @@ test('R8: a storage failure answers 500 and logs the cause', async (t) => {
     assert.match(log.mock.calls[0].arguments[0], /^could not store the reservation, check .*no such table/);
   });
 });
+
+const availability = (request, reference = 'P1') => request('GET', `/parts/${reference}/availability`);
+const quantities = (stock, reserved, available) => ({ reference: 'P1', stock, reserved, available });
+
+test('R10: availability with no, one and several reservations of the part', async () => {
+  await withStock(async ({ request, reserve }) => {
+    const none = await availability(request);
+    assert.equal(none.status, 200);
+    assert.deepEqual(none.body, quantities(10, 0, 10));
+    assert.equal((await reserve(3)).status, 201);
+    assert.deepEqual((await availability(request)).body, quantities(10, 3, 7));
+    assert.equal((await reserve(2)).status, 201);
+    assert.deepEqual((await availability(request)).body, quantities(10, 5, 5));
+    await addPart(request, 'P2', 5);
+    assert.equal((await reserve(4, 'P2')).status, 201);
+    assert.deepEqual((await availability(request)).body, quantities(10, 5, 5));
+  });
+});
+
+test('R10: a cancelled reservation is not counted as reserved', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    assert.equal((await reserve(3)).status, 201);
+    assert.equal((await reserve(2)).status, 201);
+    withDb(dbPath, (db) => db.exec("UPDATE reservations SET status = 'ANNULÉE' WHERE id = 1"));
+    assert.deepEqual((await availability(request)).body, quantities(10, 2, 8));
+  });
+});
+
+test('R10: available is negative when a validated sale took reserved stock', async () => {
+  await withStock(async ({ request, reserve }) => {
+    assert.equal((await reserve(8)).status, 201);
+    const sale = await request('POST', '/sales', { customerId: 1, lines: [{ partReference: 'P1', quantity: 5 }] });
+    assert.equal(sale.status, 201);
+    assert.equal((await request('POST', `/sales/${sale.body.id}/validate`)).status, 200);
+    assert.deepEqual((await availability(request)).body, quantities(5, 8, -3));
+  });
+});
+
+test('R10: the availability of an unknown part answers 404', async () => {
+  await withStock(async ({ request }) => {
+    const res = await availability(request, 'NOPE');
+    assert.equal(res.status, 404);
+    assert.equal(res.body.error, 'part NOPE not found');
+  });
+});
+
+test('R10: the reference is decoded and trimmed, and a bad encoding answers 400', async () => {
+  await withStock(async ({ request }) => {
+    const res = await request('GET', '/parts/%20P1%20/availability?x=1');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, quantities(10, 0, 10));
+    const bad = await availability(request, '%E0%A4%A');
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error, 'reference is not valid URL encoding');
+  });
+});
+
+test('R10: a method other than GET on the availability answers 405 with Allow', async () => {
+  await withStock(async ({ request }) => {
+    const res = await request('POST', '/parts/P1/availability');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET');
+  });
+});
+
+test('R10: a storage failure on the availability answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withStock(async ({ request, dbPath }) => {
+    withDb(dbPath, (db) => db.exec('DROP TABLE reservations'));
+    const res = await availability(request);
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not read the availability');
+    assert.match(log.mock.calls[0].arguments[0], /^could not read the availability, check .*no such table/);
+  });
+});
