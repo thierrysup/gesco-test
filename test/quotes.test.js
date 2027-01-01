@@ -215,3 +215,91 @@ test('R4: an unknown quote answers 404 and other methods answer 405', async () =
     }
   });
 });
+
+// Creates an open quote and returns its body.
+async function openQuote(request) {
+  const created = await request('POST', '/quotes', quote(['A', 3], ['B', 1]));
+  assert.equal(created.status, 201);
+  return created.body;
+}
+
+test('R5: an open quote is refused', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    const expected = { ...await openQuote(request), status: 'REFUSÉ' };
+    const res = await request('POST', '/quotes/1/refuse');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, expected);
+    assert.deepEqual((await request('GET', '/quotes/1')).body, expected);
+  });
+});
+
+test('R5: a refused quote cannot be refused again and stays unchanged', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    await openQuote(request);
+    assert.equal((await request('POST', '/quotes/1/refuse')).status, 200);
+    const before = (await request('GET', '/quotes/1')).body;
+    const res = await request('POST', '/quotes/1/refuse');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'cannot refuse a quote in status REFUSÉ' });
+    assert.deepEqual((await request('GET', '/quotes/1')).body, before);
+  });
+});
+
+test('R5: an accepted quote cannot be refused and stays unchanged', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await openQuote(request);
+    // No route accepts a quote yet.
+    withDb(dbPath, (db) => db.exec("UPDATE quotes SET status = 'ACCEPTÉ' WHERE id = 1"));
+    const before = (await request('GET', '/quotes/1')).body;
+    const res = await request('POST', '/quotes/1/refuse');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'cannot refuse a quote in status ACCEPTÉ' });
+    assert.deepEqual((await request('GET', '/quotes/1')).body, before);
+  });
+});
+
+test('R5: refusing a quote leaves the other quotes open', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    await openQuote(request);
+    const other = await openQuote(request);
+    assert.equal((await request('POST', '/quotes/1/refuse')).status, 200);
+    assert.deepEqual((await request('GET', '/quotes/2')).body, other);
+  });
+});
+
+test('R5: refusing an unknown quote answers 404 and another method answers 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    const open = await openQuote(request);
+    for (const seg of ['999', '0', 'abc', '1.5']) {
+      const res = await request('POST', `/quotes/${seg}/refuse`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `quote ${seg} not found` });
+    }
+    const res = await request('GET', '/quotes/1/refuse');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+    assert.deepEqual((await request('GET', '/quotes/1')).body, open);
+  });
+});
+
+test('R5: a failed refusal answers 500, logs the cause and leaves the quote open', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const open = await openQuote(request);
+    withDb(dbPath, (db) => db.exec(
+      "CREATE TRIGGER block BEFORE UPDATE ON quotes BEGIN SELECT RAISE(ABORT, 'disk trouble'); END"));
+    const res = await request('POST', '/quotes/1/refuse');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not refuse the quote' });
+    assert.match(logged.mock.calls[0].arguments[0], /could not refuse the quote.*disk trouble/);
+    assert.deepEqual((await request('GET', '/quotes/1')).body, open);
+  });
+});
