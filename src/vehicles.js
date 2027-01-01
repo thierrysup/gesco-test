@@ -1,11 +1,12 @@
 'use strict';
-// Vehicles: record one for a customer, read it back, list those of a customer. A registration belongs to
-// one vehicle only, however it is written: registration_key, upper case without spaces or hyphens,
-// carries the uniqueness.
+// Vehicles: record one for a customer, read it back, list those of a customer and the parts compatible
+// with one. A registration belongs to one vehicle only, however it is written: registration_key, upper
+// case without spaces or hyphens, carries the uniqueness.
 
 // One segment only: /vehicles/:id/... stays free.
 const COLLECTION = /^\/vehicles(\?.*)?$/;
 const ITEM = /^\/vehicles\/([^/?#]+)$/;
+const PARTS = /^\/vehicles\/([^/?#]+)\/parts(\?.*)?$/;
 const OF_CUSTOMER = /^\/customers\/([^/?#]+)\/vehicles(?:\?.*)?$/;
 const SEPARATORS = /[\s\-]/g;
 
@@ -37,8 +38,9 @@ function toVehicleJson(row) {
   };
 }
 
-// The customers and models tables must exist.
-function mount(db, { readJson }) {
+// The customers, models, parts and compatibilities tables must exist. priceToday returns cents,
+// exactQuantity a BigInt.
+function mount(db, { readJson, priceToday, exactQuantity }) {
   db.exec(`CREATE TABLE IF NOT EXISTS vehicles(
     id INTEGER PRIMARY KEY,
     customer_id INTEGER NOT NULL REFERENCES customers(id),
@@ -52,6 +54,11 @@ function mount(db, { readJson }) {
   const selectStmt = db.prepare('SELECT id, customer_id, registration, model_id FROM vehicles WHERE id = ?');
   const byCustomerStmt = db.prepare(
     'SELECT id, customer_id, registration, model_id FROM vehicles WHERE customer_id = ? ORDER BY registration_key');
+
+  // One row per part, whatever the number of year ranges. The years are not filtered: a vehicle has none.
+  const partsStmt = db.prepare(`SELECT p.id, p.reference, p.designation, p.price_cents FROM parts p
+    WHERE EXISTS (SELECT 1 FROM compatibilities c WHERE c.part_id = p.id AND c.model_id = ?)
+    ORDER BY p.reference`);
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -77,8 +84,8 @@ function mount(db, { readJson }) {
     }));
   }
 
-  // seg is one raw URL segment.
-  function read(send, seg) {
+  // seg is one raw URL segment. Answers 404 or 500 itself and returns undefined.
+  function find(send, seg) {
     const notFound = { error: `vehicle ${seg} not found` };
     if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
     let row;
@@ -89,7 +96,31 @@ function mount(db, { readJson }) {
       return send(500, { error: 'could not read the vehicle' });
     }
     if (!row) return send(404, notFound);
-    send(200, toVehicleJson(row));
+    return row;
+  }
+
+  function read(send, seg) {
+    const row = find(send, seg);
+    if (row) send(200, toVehicleJson(row));
+  }
+
+  function listParts(send, seg) {
+    const vehicle = find(send, seg);
+    if (!vehicle) return;
+    let parts;
+    try {
+      parts = partsStmt.all(vehicle.model_id).map((p) => ({
+        reference: p.reference,
+        designation: p.designation,
+        price: priceToday(Number(p.id), p.price_cents) / 100,
+        quantity: Number(exactQuantity(Number(p.id))),
+      }));
+    } catch (e) {
+      console.error('could not list the parts of the vehicle, check the parts, compatibilities, price '
+        + `changes and stock movements tables in the database: ${e.message}`);
+      return send(500, { error: 'could not list the parts of the vehicle' });
+    }
+    send(200, parts);
   }
 
   // seg is one raw URL segment.
@@ -108,7 +139,8 @@ function mount(db, { readJson }) {
     send(200, rows.map(toVehicleJson));
   }
 
-  // Claims only /vehicles, /vehicles/:id and /customers/:id/vehicles; returns false for any other URL.
+  // Claims only /vehicles, /vehicles/:id, /vehicles/:id/parts and /customers/:id/vehicles; returns
+  // false for any other URL.
   function handle(req, send) {
     const c = OF_CUSTOMER.exec(req.url);
     if (c) {
@@ -127,12 +159,15 @@ function mount(db, { readJson }) {
       }
       return true;
     }
-    const m = ITEM.exec(req.url);
+    const item = ITEM.exec(req.url);
+    const m = item || PARTS.exec(req.url);
     if (!m) return false;
     if (req.method !== 'GET') {
       send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
-    } else {
+    } else if (item) {
       read(send, m[1]);
+    } else {
+      listParts(send, m[1]);
     }
     return true;
   }
