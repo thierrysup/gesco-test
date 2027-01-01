@@ -333,7 +333,10 @@ function createServer({ dbPath }) {
   // Mounted after purchase orders, whose table it references.
   const claims = require('./claims.js').mount(db, { readJson });
   // inventories before stock: stock.js is to read its tables.
-  const inventories = require('./inventories.js').mount(db, { readJson });
+  const inventories = require('./inventories.js').mount(db, {
+    readJson,
+    exactQuantity: (partId) => stock.exactQuantity(partId),
+  });
   const stock = require('./stock.js').mount(db, lookup);
   // After customers.js and stock.js, whose tables and quantities it reads.
   const reservations = require('./reservations.js').mount(db, { readJson, exactQuantity: stock.exactQuantity });

@@ -1,12 +1,14 @@
 'use strict';
-// Inventories: open one, read it back, and record or correct the counted quantity of a part while
-// it is open. Only one is open at a time: the partial unique index holds it in the database, so it
-// also holds across restarts. Counting neither reads nor writes the stock.
+// Inventories: open one, read it back, record or correct the counted quantity of a part while it
+// is open, and show the differences between the counts and the stock. Only one is open at a time: the partial unique index holds it in the database, so it
+// also holds across restarts. Counting neither reads nor writes the stock; the differences only
+// read it.
 
 // Exact shapes only: any other /inventories/:id/... is left to other handlers.
 const COLLECTION = /^\/inventories(\?.*)?$/;
 const ITEM = /^\/inventories\/([^/?#]+)$/;
 const COUNT = /^\/inventories\/([^/?#]+)\/counts\/([^/?#]+)$/;
+const DIFFERENCES = /^\/inventories\/([^/?#]+)\/differences$/;
 
 const OPEN = 'OUVERT';
 
@@ -14,7 +16,7 @@ function toInventoryJson(row) {
   return { id: Number(row.id), status: row.status, openedAt: row.opened_at, closedAt: row.closed_at };
 }
 
-function mount(db, { readJson }) {
+function mount(db, { readJson, exactQuantity }) {
   db.exec(`CREATE TABLE IF NOT EXISTS inventories(
     id INTEGER PRIMARY KEY,
     status TEXT NOT NULL CHECK(status IN ('OUVERT','CLÔTURÉ')),
@@ -37,6 +39,9 @@ function mount(db, { readJson }) {
   const insertLineStmt = db.prepare(
     'INSERT INTO inventory_lines(inventory_id, part_id, counted_quantity) VALUES (?, ?, ?)');
   const updateLineStmt = db.prepare('UPDATE inventory_lines SET counted_quantity = ? WHERE id = ?');
+  const countedStmt = db.prepare(`SELECT l.part_id, p.reference, l.counted_quantity
+    FROM inventory_lines l JOIN parts p ON p.id = l.part_id
+    WHERE l.inventory_id = ? ORDER BY p.reference`);
 
   // No body is expected and none is read.
   function open(send) {
@@ -120,8 +125,32 @@ function mount(db, { readJson }) {
     send(out.status, out.body);
   }
 
-  // Claims only /inventories, /inventories/:id and /inventories/:id/counts/:reference;
-  // returns false for any other URL.
+  // One row per counted part, against its current stock. seg is one raw URL segment.
+  function differences(send, seg) {
+    const notFound = { error: `inventory ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let rows;
+    try {
+      if (!selectStmt.get(Number(seg))) return send(404, notFound);
+      rows = countedStmt.all(Number(seg)).map((l) => {
+        const stock = exactQuantity(l.part_id);
+        const counted = BigInt(l.counted_quantity);
+        return {
+          reference: l.reference,
+          stock: Number(stock),
+          counted: Number(counted),
+          difference: Number(counted - stock),
+        };
+      });
+    } catch (e) {
+      console.error(`could not read the differences, check the inventories, inventory_lines, parts and stock_movements tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the differences' });
+    }
+    send(200, rows);
+  }
+
+  // Claims only /inventories, /inventories/:id, /inventories/:id/counts/:reference and
+  // /inventories/:id/differences; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
@@ -137,6 +166,15 @@ function mount(db, { readJson }) {
         send(405, { error: 'method not allowed, use PUT' }, { Allow: 'PUT' });
       } else {
         count(req, send, c[1], c[2]);
+      }
+      return true;
+    }
+    const d = DIFFERENCES.exec(req.url);
+    if (d) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        differences(send, d[1]);
       }
       return true;
     }

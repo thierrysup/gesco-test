@@ -228,3 +228,95 @@ test('a wrong method on the count route answers 405', async () => {
     assert.equal(res.allow, 'PUT');
   });
 });
+
+// Changes the stock by an adjustment declared by one person and approved by another.
+async function adjustStock(request, reference, quantity) {
+  const declared = await request('POST', `/parts/${reference}/stock/adjustments`,
+    { quantity, reason: 'AUTRE', comment: 'test stock', author: 'alice' });
+  assert.equal(declared.status, 201);
+  const approved = await request('POST', `/stock-adjustments/${declared.body.id}/approve`, { author: 'bob' });
+  assert.equal(approved.status, 200);
+}
+async function assertDifferences(request, id, rows) {
+  const res = await request('GET', `/inventories/${id}/differences`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, rows);
+}
+const row = (reference, stock, counted, difference) => ({ reference, stock, counted, difference });
+
+test('R14: each counted part shows its stock, counted quantity and difference', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await openWithParts(request, 'C', 'A', 'B', 'UNCOUNTED');
+    for (const reference of ['C', 'A', 'B', 'UNCOUNTED']) await adjustStock(request, reference, 5);
+    await assertCount(request, 1, 'C', 5, 201);
+    await assertCount(request, 1, 'A', 8, 201);
+    await assertCount(request, 1, 'B', 2, 201);
+    await assertDifferences(request, 1, [row('A', 5, 8, 3), row('B', 5, 2, -3), row('C', 5, 5, 0)]);
+  });
+});
+
+test('R14: the differences follow the current stock and write none', async () => {
+  const dbPath = tmpDb();
+  const movements = () => withDb(dbPath, (db) =>
+    Number(db.prepare('SELECT COUNT(*) AS n FROM stock_movements').get().n));
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    await adjustStock(request, 'A', 4);
+    await assertCount(request, 1, 'A', 6, 201);
+    await assertDifferences(request, 1, [row('A', 4, 6, 2)]);
+    await adjustStock(request, 'A', 7);
+    await assertDifferences(request, 1, [row('A', 11, 6, -5)]);
+    assert.equal(movements(), 2);
+  });
+});
+
+test('R14: only the parts counted in the inventory asked for are listed', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A', 'B');
+    await assertCount(request, 1, 'A', 5, 201);
+    closeInventory(dbPath, 1);
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    await assertCount(request, 2, 'B', 2, 201);
+    await assertDifferences(request, 2, [row('B', 0, 2, 2)]);
+  });
+});
+
+test('R14: an inventory with no count has no differences', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await openWithParts(request, 'A');
+    await adjustStock(request, 'A', 5);
+    await assertDifferences(request, 1, []);
+  });
+});
+
+test('R14: the differences of an unknown or malformed inventory id answer 404', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const id of ['99', '0', 'abc']) {
+      const res = await request('GET', `/inventories/${id}/differences`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `inventory ${id} not found` });
+    }
+  });
+});
+
+test('a wrong method on the differences route answers 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const res = await request('POST', '/inventories/1/differences');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET');
+  });
+});
+
+test('a storage failure on the differences answers 500 and logs the cause', async (t) => {
+  const dbPath = tmpDb();
+  const logged = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    withDb(dbPath, (db) => db.exec('DROP TABLE inventory_lines'));
+    const res = await request('GET', '/inventories/1/differences');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not read the differences' });
+  });
+  assert.match(logged.mock.calls[0].arguments[0], /could not read the differences.*no such table/);
+});
