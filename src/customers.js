@@ -1,6 +1,7 @@
 'use strict';
-// Customers: record one, read it back, list them by name. A phone belongs to one customer only, however
-// it is written: phone_key, the phone without its separators, carries the uniqueness.
+// Customers: record one, read it back, list them by name, count them per city (GET /customers/summary).
+// A phone belongs to one customer only, however it is written: phone_key, the phone without its
+// separators, carries the uniqueness.
 
 // One segment only: /customers/:id/... belongs to other modules.
 const COLLECTION = /^\/customers(\?.*)?$/;
@@ -11,6 +12,7 @@ const SEPARATORS = /[\s.\-()\[\]]/g;
 const fold = (s) => s.normalize('NFC').toLowerCase();
 // French order, not SQL's binary one, which puts lower case and accented names after Z.
 const byName = (a, b) => a.name.localeCompare(b.name, 'fr') || a.id - b.id;
+const byCity = (a, b) => a.city.localeCompare(b.city, 'fr');
 
 function validateCustomer(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -44,6 +46,8 @@ function mount(db, { readJson }) {
   const insertStmt = db.prepare('INSERT INTO customers(name, phone, phone_key, city) VALUES (?, ?, ?, ?)');
   const selectStmt = db.prepare('SELECT id, name, phone, city FROM customers WHERE id = ?');
   const listStmt = db.prepare('SELECT id, name, phone, city FROM customers');
+  // By the city as recorded, not folded: Douala and douala are two rows.
+  const countByCityStmt = db.prepare('SELECT city, COUNT(*) AS n FROM customers GROUP BY city ORDER BY city');
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -92,7 +96,19 @@ function mount(db, { readJson }) {
     send(200, customers);
   }
 
-  // Claims only /customers and /customers/:id; returns false for any other URL.
+  function summary(send) {
+    let cities;
+    try {
+      // The sort is stable: cities equal in French order keep the SQL order.
+      cities = countByCityStmt.all().map((row) => ({ city: row.city, customers: Number(row.n) })).sort(byCity);
+    } catch (e) {
+      console.error(`could not read the customer summary, check the customers table in the database: ${e.message}`);
+      return send(500, { error: 'could not read the customer summary' });
+    }
+    send(200, cities);
+  }
+
+  // Claims only /customers, /customers/summary and /customers/:id; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method === 'POST') {
@@ -110,6 +126,15 @@ function mount(db, { readJson }) {
         } else {
           list(send, wanted);
         }
+      }
+      return true;
+    }
+    // Before ITEM, which would read "summary" as an id.
+    if (req.url === '/customers/summary') {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        summary(send);
       }
       return true;
     }
