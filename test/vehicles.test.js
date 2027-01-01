@@ -266,3 +266,72 @@ test('R3: a storage failure on the parts of a vehicle answers 500 and logs the c
     assert.match(log.mock.calls[0].arguments[0], /^could not list the parts of the vehicle, check .*no such table/);
   });
 });
+
+test('R2: the vehicles of a customer come back sorted by registration, only theirs', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const vehicle = await seed(request);
+    const other = await request('POST', '/customers', { ...AWA, phone: '699 00 00 00' });
+    const created = {};
+    for (const [customerId, registration] of [
+      [vehicle.customerId, 'CD200'],
+      [vehicle.customerId, 'AB 950'],
+      [other.body.id, 'AB 100'],
+      [vehicle.customerId, 'bb100'],
+      [vehicle.customerId, 'AB-900'],
+    ]) {
+      const res = await request('POST', '/vehicles', { ...vehicle, customerId, registration });
+      assert.equal(res.status, 201, registration);
+      created[registration] = res.body;
+    }
+    const list = await request('GET', `/customers/${vehicle.customerId}/vehicles`);
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body, ['AB-900', 'AB 950', 'bb100', 'CD200'].map((r) => created[r]));
+    const theirs = await request('GET', `/customers/${other.body.id}/vehicles?x=1`);
+    assert.equal(theirs.status, 200);
+    assert.deepEqual(theirs.body, [created['AB 100']]);
+  });
+});
+
+test('R2: a customer without vehicle has an empty list', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const { customerId } = await seed(request);
+    const list = await request('GET', `/customers/${customerId}/vehicles`);
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body, []);
+  });
+});
+
+test('R2: the vehicles of an unknown or malformed customer id answer 404', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await seed(request);
+    for (const seg of ['999', 'abc', '0', '01', '99999999999999999999']) {
+      const res = await request('GET', `/customers/${seg}/vehicles`);
+      assert.equal(res.status, 404, seg);
+      assert.equal(res.body.error, `customer ${seg} not found`);
+    }
+  });
+});
+
+test('R2: a wrong method on the vehicles of a customer answers 405 with Allow', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const method of ['POST', 'DELETE']) {
+      const res = await request(method, '/customers/1/vehicles');
+      assert.equal(res.status, 405, method);
+      assert.equal(res.allow, 'GET', method);
+    }
+  });
+});
+
+test('R2: a storage failure on the vehicles of a customer answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    const { customerId } = await seed(request);
+    withDb(dbPath, (db) => db.exec('DROP TABLE vehicles'));
+    const list = await request('GET', `/customers/${customerId}/vehicles`);
+    assert.equal(list.status, 500);
+    assert.equal(list.body.error, 'could not list the vehicles');
+    assert.equal(log.mock.calls.length, 1);
+    assert.match(log.mock.calls[0].arguments[0], /^could not list the vehicles, check .*no such table/);
+  });
+});
