@@ -1,5 +1,6 @@
 'use strict';
-// Claims on purchase orders: record one with its reason and read it back.
+// Claims on purchase orders: record one with its reason and read it back, and
+// count them per supplier (GET /claims/summary).
 
 // One segment only: /claims/:id/... belongs to other modules.
 const ITEM = /^\/claims\/([^/?#]+)$/;
@@ -44,6 +45,13 @@ function mount(db, { readJson }) {
   const insertStmt = db.prepare('INSERT INTO claims(order_id, reason) VALUES (?, ?)');
   const selectStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims WHERE id = ?');
 
+  // Open and closed claims both count. COUNT(c.id) keeps at 0 a supplier with no
+  // order, or with orders and no claim.
+  const summaryStmt = db.prepare(`SELECT s.id, s.name, COUNT(c.id) AS n FROM suppliers s
+    LEFT JOIN purchase_orders o ON o.supplier_id = s.id
+    LEFT JOIN claims c ON c.order_id = o.id
+    GROUP BY s.id ORDER BY s.id`);
+
   async function create(req, send) {
     const body = await readJson(req);
     if (body.error) return send(400, { error: body.error });
@@ -80,13 +88,33 @@ function mount(db, { readJson }) {
     send(200, toClaimJson(row));
   }
 
-  // Claims only /claims and /claims/:id; returns false for any other URL.
+  function summary(send) {
+    let rows;
+    try {
+      rows = summaryStmt.all();
+    } catch (e) {
+      console.error(`could not read the claims summary, check the suppliers, purchase_orders and claims tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the claims summary' });
+    }
+    send(200, rows.map((r) => ({ supplierId: Number(r.id), name: r.name, claims: Number(r.n) })));
+  }
+
+  // Claims only /claims, /claims/summary and /claims/:id; returns false for any other URL.
   function handle(req, send) {
     if (req.url === '/claims') {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         create(req, send);
+      }
+      return true;
+    }
+    // Before the /:id pattern, which would read "summary" as a claim number.
+    if (req.url === '/claims/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       }
       return true;
     }
