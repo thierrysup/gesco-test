@@ -1,9 +1,11 @@
 'use strict';
-// Claims on purchase orders: record one with its reason and read it back.
+// Claims on purchase orders: record one with its reason, read it back and list them,
+// optionally by status.
 
+const COLLECTION = /^\/claims(?:\?.*)?$/;
 // One segment only: /claims/:id/... belongs to other modules.
 const ITEM = /^\/claims\/([^/?#]+)$/;
-// The two statuses of a claim, for the CHECK.
+// The two statuses of a claim, for the CHECK and the list filter.
 const STATUSES = ['OUVERTE', 'CLÔTURÉE'];
 
 function validateClaim(body) {
@@ -43,6 +45,9 @@ function mount(db, { readJson }) {
   const selectOrderStmt = db.prepare('SELECT id FROM purchase_orders WHERE id = ?');
   const insertStmt = db.prepare('INSERT INTO claims(order_id, reason) VALUES (?, ?)');
   const selectStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims WHERE id = ?');
+  const listStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims ORDER BY id');
+  const listByStatusStmt = db.prepare(
+    'SELECT id, order_id, reason, status, response FROM claims WHERE status = ? ORDER BY id');
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -80,13 +85,37 @@ function mount(db, { readJson }) {
     send(200, toClaimJson(row));
   }
 
-  // Claims only /claims and /claims/:id; returns false for any other URL.
+  // Every claim, or those in the given status, by number, each with the body of the single read.
+  function list(send, status) {
+    let claims;
+    try {
+      const rows = status === undefined ? listStmt.all() : listByStatusStmt.all(status);
+      claims = rows.map(toClaimJson);
+    } catch (e) {
+      console.error(`could not list the claims, check the claims table in the database: ${e.message}`);
+      return send(500, { error: 'could not list the claims' });
+    }
+    send(200, claims);
+  }
+
+  // Claims only /claims (POST, and GET with an optional ?status=) and /claims/:id;
+  // returns false for any other URL.
   function handle(req, send) {
-    if (req.url === '/claims') {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+    if (COLLECTION.test(req.url)) {
+      if (req.method === 'POST') {
         create(req, send);
+      } else if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
+      } else {
+        // The query is what follows the first "?", empty without one.
+        const status = new URLSearchParams(req.url.slice('/claims'.length)).get('status');
+        if (status === null) {
+          list(send);
+        } else if (STATUSES.includes(status)) {
+          list(send, status);
+        } else {
+          send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
+        }
       }
       return true;
     }
