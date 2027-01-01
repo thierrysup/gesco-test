@@ -1,12 +1,13 @@
 'use strict';
 // Claims on purchase orders: record one with its reason, read it back, list them,
-// optionally by status, close one with a response, and count them per supplier
-// (GET /claims/summary).
+// optionally by status, close one with a response, count them per supplier
+// (GET /claims/summary), and list those of one supplier (GET /suppliers/:id/claims).
 
 const COLLECTION = /^\/claims(?:\?.*)?$/;
 // One segment only: of the sub-paths of a claim, only /close is claimed here.
 const ITEM = /^\/claims\/([^/?#]+)$/;
 const CLOSE = /^\/claims\/([^/?#]+)\/close$/;
+const OF_SUPPLIER = /^\/suppliers\/([^/?#]+)\/claims(?:\?.*)?$/;
 // The two statuses of a claim, for the CHECK and the list filter.
 const STATUSES = ['OUVERTE', 'CLÔTURÉE'];
 
@@ -35,7 +36,7 @@ function toClaimJson(row) {
   };
 }
 
-// Mounted after purchase-orders.js, which creates the referenced table.
+// Mounted after suppliers.js and purchase-orders.js, which create the tables read here.
 function mount(db, { readJson }) {
   const statusList = STATUSES.map((s) => `'${s}'`).join(',');
   db.exec(`CREATE TABLE IF NOT EXISTS claims(
@@ -50,6 +51,10 @@ function mount(db, { readJson }) {
   const listStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims ORDER BY id');
   const listByStatusStmt = db.prepare(
     'SELECT id, order_id, reason, status, response FROM claims WHERE status = ? ORDER BY id');
+  const supplierStmt = db.prepare('SELECT id FROM suppliers WHERE id = ?');
+  const listOfSupplierStmt = db.prepare(`SELECT c.id, c.order_id, c.reason, c.status, c.response FROM claims c
+    JOIN purchase_orders o ON o.id = c.order_id
+    WHERE o.supplier_id = ? ORDER BY c.id`);
   // One conditional UPDATE: the WHERE clause holds the rule, so a closed claim never changes.
   const closeStmt = db.prepare("UPDATE claims SET status = 'CLÔTURÉE', response = ? WHERE id = ? AND status = 'OUVERTE'");
 
@@ -121,6 +126,22 @@ function mount(db, { readJson }) {
   }
 
   // seg is one raw URL segment.
+  function listOfSupplier(send, seg) {
+    const notFound = { error: `supplier ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let claims;
+    try {
+      if (!supplierStmt.get(Number(seg))) return send(404, notFound);
+      claims = listOfSupplierStmt.all(Number(seg)).map(toClaimJson);
+    } catch (e) {
+      console.error('could not list the claims of the supplier, check the suppliers, purchase_orders and claims '
+        + `tables in the database: ${e.message}`);
+      return send(500, { error: 'could not list the claims of the supplier' });
+    }
+    send(200, claims);
+  }
+
+  // seg is one raw URL segment.
   async function close(req, send, seg) {
     const notFound = { error: `claim ${seg} not found` };
     if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
@@ -147,8 +168,17 @@ function mount(db, { readJson }) {
   }
 
   // Claims only /claims (POST, and GET with an optional ?status=), /claims/summary,
-  // /claims/:id and /claims/:id/close; returns false for any other URL.
+  // /claims/:id, /claims/:id/close and /suppliers/:id/claims; returns false for any other URL.
   function handle(req, send) {
+    const s = OF_SUPPLIER.exec(req.url);
+    if (s) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        listOfSupplier(send, s[1]);
+      }
+      return true;
+    }
     if (COLLECTION.test(req.url)) {
       if (req.method === 'POST') {
         create(req, send);

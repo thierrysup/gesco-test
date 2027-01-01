@@ -1,7 +1,7 @@
 'use strict';
 // US-06: suppliers. Mounted by server.js (D2): mount(db) creates the table and
 // returns handle(req, send), which claims only /suppliers, /suppliers/... and
-// GET /suppliers?country=.
+// GET /suppliers?country=. /suppliers/:id/claims is left to claims.js.
 
 // One list for the table CHECK and the validator (D4).
 const CURRENCIES = ['XAF', 'USD', 'CNY', 'EUR', 'NGN'];
@@ -303,6 +303,8 @@ function mount(db) {
         listPrices(req, send, m[1]);
         return true;
       }
+      // The claims of a supplier belong to claims.js, which also refuses other methods.
+      if (/^\/claims(?:\?.*)?$/.test(m[2])) return false;
       // Any other sub-path is not served.
       send(404, { error: 'not found' });
       return true;
