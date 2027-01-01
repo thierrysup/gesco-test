@@ -1,10 +1,11 @@
 'use strict';
-// Claims on purchase orders: record one with its reason, read it back and list them,
-// optionally by status.
+// Claims on purchase orders: record one with its reason, read it back, list them,
+// optionally by status, and close one with a response.
 
 const COLLECTION = /^\/claims(?:\?.*)?$/;
-// One segment only: /claims/:id/... belongs to other modules.
+// One segment only: of the sub-paths of a claim, only /close is claimed here.
 const ITEM = /^\/claims\/([^/?#]+)$/;
+const CLOSE = /^\/claims\/([^/?#]+)\/close$/;
 // The two statuses of a claim, for the CHECK and the list filter.
 const STATUSES = ['OUVERTE', 'CLÔTURÉE'];
 
@@ -48,6 +49,8 @@ function mount(db, { readJson }) {
   const listStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims ORDER BY id');
   const listByStatusStmt = db.prepare(
     'SELECT id, order_id, reason, status, response FROM claims WHERE status = ? ORDER BY id');
+  // One conditional UPDATE: the WHERE clause holds the rule, so a closed claim never changes.
+  const closeStmt = db.prepare("UPDATE claims SET status = 'CLÔTURÉE', response = ? WHERE id = ? AND status = 'OUVERTE'");
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -98,8 +101,34 @@ function mount(db, { readJson }) {
     send(200, claims);
   }
 
-  // Claims only /claims (POST, and GET with an optional ?status=) and /claims/:id;
-  // returns false for any other URL.
+  // seg is one raw URL segment.
+  async function close(req, send, seg) {
+    const notFound = { error: `claim ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    // Read the body first: no await between the UPDATE and the read.
+    const body = await readJson(req);
+    if (body.error) return send(400, { error: body.error });
+    const response = body.value?.response;
+    if (typeof response !== 'string' || !response.trim()) {
+      return send(400, { error: 'response is required (non-empty text)' });
+    }
+    let closed;
+    let row;
+    try {
+      closed = Number(closeStmt.run(response.trim(), Number(seg)).changes) === 1;
+      // After a refusal, read only to tell an unknown claim from a closed one.
+      row = selectStmt.get(Number(seg));
+    } catch (e) {
+      console.error(`could not close the claim, check the claims table in the database: ${e.message}`);
+      return send(500, { error: 'could not close the claim' });
+    }
+    if (!row) return send(404, notFound);
+    if (!closed) return send(409, { error: `cannot close a claim in status ${row.status}` });
+    send(200, toClaimJson(row));
+  }
+
+  // Claims only /claims (POST, and GET with an optional ?status=), /claims/:id and
+  // /claims/:id/close; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method === 'POST') {
@@ -116,6 +145,15 @@ function mount(db, { readJson }) {
         } else {
           send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
         }
+      }
+      return true;
+    }
+    const c = CLOSE.exec(req.url);
+    if (c) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        close(req, send, c[1]);
       }
       return true;
     }
