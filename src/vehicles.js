@@ -1,7 +1,7 @@
 'use strict';
-// Vehicles: record one for a customer, read it back, list those of a customer and the parts compatible
-// with one. A registration belongs to one vehicle only, however it is written: registration_key, upper
-// case without spaces or hyphens, carries the uniqueness.
+// Vehicles: record one for a customer, read it back, find it by its registration, list those of a
+// customer and the parts compatible with one. A registration belongs to one vehicle only, however it is
+// written: registration_key, upper case without spaces or hyphens, carries the uniqueness.
 
 // One segment only: /vehicles/:id/... stays free.
 const COLLECTION = /^\/vehicles(\?.*)?$/;
@@ -11,6 +11,9 @@ const OF_CUSTOMER = /^\/customers\/([^/?#]+)\/vehicles(?:\?.*)?$/;
 const SEPARATORS = /[\s\-]/g;
 
 const isId = (v) => Number.isSafeInteger(v) && v >= 1;
+
+// The form under which a registration is unique and searched.
+const registrationKey = (typed) => typed.trim().toUpperCase().replace(SEPARATORS, '');
 
 function validateVehicle(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -22,7 +25,7 @@ function validateVehicle(body) {
     return { error: 'registration is required (non-empty text)' };
   }
   const typed = registration.trim();
-  const key = typed.toUpperCase().replace(SEPARATORS, '');
+  const key = registrationKey(typed);
   if (!key) return { error: 'registration must contain more than spaces and hyphens' };
   if (!isId(modelId)) return { error: 'modelId must be an integer >= 1' };
   return { vehicle: { customerId, registration: typed, modelId }, key };
@@ -52,6 +55,8 @@ function mount(db, { readJson, priceToday, exactQuantity }) {
   const insertStmt = db.prepare(
     'INSERT INTO vehicles(customer_id, registration, registration_key, model_id) VALUES (?, ?, ?, ?)');
   const selectStmt = db.prepare('SELECT id, customer_id, registration, model_id FROM vehicles WHERE id = ?');
+  const byKeyStmt = db.prepare(
+    'SELECT id, customer_id, registration, model_id FROM vehicles WHERE registration_key = ?');
   const byCustomerStmt = db.prepare(
     'SELECT id, customer_id, registration, model_id FROM vehicles WHERE customer_id = ? ORDER BY registration_key');
 
@@ -82,6 +87,22 @@ function mount(db, { readJson, priceToday, exactQuantity }) {
     send(201, toVehicleJson({
       id: r.lastInsertRowid, customer_id: customerId, registration, model_id: modelId,
     }));
+  }
+
+  // registration is the decoded query value, null when the parameter is absent.
+  function search(send, registration) {
+    const key = registration === null ? '' : registrationKey(registration);
+    if (!key) {
+      return send(400, { error: 'registration is required, with more than spaces and hyphens' });
+    }
+    let rows;
+    try {
+      rows = byKeyStmt.all(key);
+    } catch (e) {
+      console.error(`could not search the vehicles, check the vehicles table in the database: ${e.message}`);
+      return send(500, { error: 'could not search the vehicles' });
+    }
+    send(200, rows.map(toVehicleJson));
   }
 
   // seg is one raw URL segment. Answers 404 or 500 itself and returns undefined.
@@ -139,8 +160,8 @@ function mount(db, { readJson, priceToday, exactQuantity }) {
     send(200, rows.map(toVehicleJson));
   }
 
-  // Claims only /vehicles, /vehicles/:id, /vehicles/:id/parts and /customers/:id/vehicles; returns
-  // false for any other URL.
+  // Claims only /vehicles (record, or search by ?registration=), /vehicles/:id, /vehicles/:id/parts and
+  // /customers/:id/vehicles; returns false for any other URL.
   function handle(req, send) {
     const c = OF_CUSTOMER.exec(req.url);
     if (c) {
@@ -152,10 +173,12 @@ function mount(db, { readJson, priceToday, exactQuantity }) {
       return true;
     }
     if (COLLECTION.test(req.url)) {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'POST') {
         create(req, send);
+      } else if (req.method === 'GET') {
+        search(send, new URLSearchParams(req.url.slice('/vehicles'.length)).get('registration'));
+      } else {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
       }
       return true;
     }

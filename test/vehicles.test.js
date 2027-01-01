@@ -142,7 +142,7 @@ test('R1: an unknown or malformed vehicle id answers 404', async () => {
 test('R1: a wrong method on a vehicle route answers 405 with Allow', async () => {
   await withServer(tmpDb(), async (request) => {
     for (const [method, url, allow] of [
-      ['GET', '/vehicles', 'POST'], ['DELETE', '/vehicles', 'POST'],
+      ['DELETE', '/vehicles', 'GET, POST'],
       ['POST', '/vehicles/1', 'GET'], ['DELETE', '/vehicles/1', 'GET'],
     ]) {
       const res = await request(method, url);
@@ -333,5 +333,97 @@ test('R2: a storage failure on the vehicles of a customer answers 500 and logs t
     assert.equal(list.body.error, 'could not list the vehicles');
     assert.equal(log.mock.calls.length, 1);
     assert.match(log.mock.calls[0].arguments[0], /^could not list the vehicles, check .*no such table/);
+  });
+});
+
+const search = (registration) => `/vehicles?registration=${encodeURIComponent(registration)}`;
+
+// Records two vehicles, so that a route listing every vehicle cannot pass.
+async function seedTwo(request) {
+  const vehicle = await seed(request);
+  const created = [];
+  for (const registration of ['LT-123 Ab', 'CE 456 XY']) {
+    const res = await request('POST', '/vehicles', { ...vehicle, registration });
+    assert.equal(res.status, 201);
+    created.push(res.body);
+  }
+  return created;
+}
+
+test('R3: an exact registration finds that vehicle only, as the single read returns it', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const [first, second] = await seedTwo(request);
+    for (const { id, registration } of [first, second]) {
+      const read = await request('GET', `/vehicles/${id}`);
+      const res = await request('GET', search(registration));
+      assert.equal(res.status, 200, registration);
+      assert.deepEqual(res.body, [read.body]);
+    }
+    const extra = await request('GET', `${search(first.registration)}&x=1`);
+    assert.deepEqual(extra.body, [first]);
+    const repeated = await request('GET', `${search(second.registration)}&registration=${
+      encodeURIComponent(first.registration)}`);
+    assert.deepEqual(repeated.body, [second]);
+  });
+});
+
+test('R3: a registration written with other case, spaces or hyphens finds the vehicle', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const [first] = await seedTwo(request);
+    for (const registration of ['lt-123 ab', 'LT123AB', 'lt 123-aB', '  Lt - 1 2 3 - a b\t']) {
+      const res = await request('GET', search(registration));
+      assert.equal(res.status, 200, registration);
+      assert.deepEqual(res.body, [first], registration);
+    }
+  });
+});
+
+test('R3: an unknown or partial registration gets an empty list', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await seedTwo(request);
+    for (const registration of ['ZZ 999', 'LT-123', '123', 'LT-123 ABC', '%']) {
+      const res = await request('GET', search(registration));
+      assert.equal(res.status, 200, registration);
+      assert.deepEqual(res.body, [], registration);
+    }
+  });
+});
+
+test('R4: a missing or empty registration answers 400 with a message', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await seedTwo(request);
+    const urls = ['/vehicles', '/vehicles?', '/vehicles?x=1', '/vehicles?registration',
+      ...['', '   ', '-', ' - - '].map(search)];
+    for (const url of urls) {
+      const res = await request('GET', url);
+      assert.equal(res.status, 400, url);
+      assert.match(res.body.error, /^registration /, url);
+    }
+  });
+});
+
+test('R3: a storage failure on the search answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await seedTwo(request);
+    withDb(dbPath, (db) => db.exec('DROP TABLE vehicles'));
+    const res = await request('GET', search('LT-123 Ab'));
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not search the vehicles');
+    assert.equal(log.mock.calls.length, 1);
+    assert.match(log.mock.calls[0].arguments[0], /^could not search the vehicles, check .*no such table/);
+  });
+});
+
+test('R7: another method on /vehicles answers 405 with Allow: GET, POST', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      for (const url of ['/vehicles', search('AB 123')]) {
+        const res = await request(method, url);
+        assert.equal(res.status, 405, `${method} ${url}`);
+        assert.equal(res.allow, 'GET, POST', `${method} ${url}`);
+      }
+    }
   });
 });
