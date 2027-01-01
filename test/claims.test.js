@@ -129,7 +129,7 @@ test('R16: other methods on the claim routes answer 405', async () => {
   try {
     const collection = await fetch(`${base}/claims`, { method: 'PUT' });
     assert.equal(collection.status, 405);
-    assert.equal(collection.headers.get('allow'), 'POST');
+    assert.equal(collection.headers.get('allow'), 'GET, POST');
     const item = await post(`${base}/claims/1`, {});
     assert.equal(item.status, 405);
     assert.equal(item.headers.get('allow'), 'GET');
@@ -149,6 +149,63 @@ test('R16: a database failure answers 500 and is logged', async (t) => {
     withDb(dbPath, (db) => db.exec('DROP TABLE claims'));
     await assertAnswer(await fetch(`${base}/claims/1`), 500, { error: 'could not read the claim' });
     assert.equal(log.mock.callCount(), 2);
+  } finally { await stop(); }
+});
+
+// Records three claims through the API and returns them as the single read answers them.
+async function createThreeClaims(base) {
+  const orderId = await createOrder(base);
+  const claims = [];
+  for (const reason of ['Carton abîmé', 'Pièce manquante', 'Mauvaise référence']) {
+    const res = await post(`${base}/claims`, { purchaseOrderId: orderId, reason });
+    assert.equal(res.status, 201);
+    claims.push(await (await fetch(`${base}/claims/${(await res.json()).id}`)).json());
+  }
+  return claims;
+}
+
+test('R18: the claims are listed sorted by number, each with the body of the single read', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    await assertAnswer(await fetch(`${base}/claims`), 200, []);
+    const claims = await createThreeClaims(base);
+    assert.ok(claims[0].id < claims[1].id && claims[1].id < claims[2].id);
+    await assertAnswer(await fetch(`${base}/claims`), 200, claims);
+    await assertAnswer(await fetch(`${base}/claims?page=2`), 200, claims);
+  } finally { await stop(); }
+});
+
+test('R18: ?status= keeps only the claims in that status', async () => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  try {
+    const [first, middle, last] = await createThreeClaims(base);
+    withDb(dbPath, (db) => db.prepare("UPDATE claims SET status = 'CLÔTURÉE', response = ? WHERE id = ?")
+      .run('Avoir accordé', middle.id));
+    await assertAnswer(await fetch(`${base}/claims?status=OUVERTE`), 200, [first, last]);
+    await assertAnswer(await fetch(`${base}/claims?status=CL%C3%94TUR%C3%89E`), 200,
+      [{ ...middle, status: 'CLÔTURÉE', response: 'Avoir accordé' }]);
+  } finally { await stop(); }
+});
+
+test('R18: an unknown status answers 400', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    for (const status of ['FERMEE', 'ouverte', '']) {
+      await assertAnswer(await fetch(`${base}/claims?status=${status}`), 400,
+        { error: 'status must be one of OUVERTE, CLÔTURÉE' });
+    }
+  } finally { await stop(); }
+});
+
+test('R18: a database failure on the list answers 500 and is logged', async (t) => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    withDb(dbPath, (db) => db.exec('DROP TABLE claims'));
+    await assertAnswer(await fetch(`${base}/claims`), 500, { error: 'could not list the claims' });
+    assert.equal(log.mock.callCount(), 1);
   } finally { await stop(); }
 });
 
