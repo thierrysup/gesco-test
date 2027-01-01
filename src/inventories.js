@@ -1,5 +1,5 @@
 'use strict';
-// Inventories: open one, read it back, record or correct the counted quantity of a part while it
+// Inventories: open one, read it back, list them all or by status, record or correct the counted quantity of a part while it
 // is open, show the differences between the counts and the stock, and close it. Only one is open at
 // a time: the partial unique index holds it in the database, so it also holds across restarts.
 // Counting neither reads nor writes the stock; the differences only read it. Closing sets the stock
@@ -14,6 +14,7 @@ const CLOSE = /^\/inventories\/([^/?#]+)\/close$/;
 
 const OPEN = 'OUVERT';
 const CLOSED = 'CLÔTURÉ';
+const STATUSES = [OPEN, CLOSED];
 
 function toInventoryJson(row) {
   return { id: Number(row.id), status: row.status, openedAt: row.opened_at, closedAt: row.closed_at };
@@ -37,6 +38,9 @@ function mount(db, { readJson, exactQuantity, recordInventory }) {
     UNIQUE(inventory_id, part_id))`);
   const insertStmt = db.prepare('INSERT INTO inventories(status, opened_at) VALUES (?, ?)');
   const selectStmt = db.prepare('SELECT id, status, opened_at, closed_at FROM inventories WHERE id = ?');
+  const listStmt = db.prepare('SELECT id, status, opened_at, closed_at FROM inventories ORDER BY id');
+  const listByStatusStmt = db.prepare(
+    'SELECT id, status, opened_at, closed_at FROM inventories WHERE status = ? ORDER BY id');
   const partStmt = db.prepare('SELECT id FROM parts WHERE reference = ?');
   const lineStmt = db.prepare('SELECT id FROM inventory_lines WHERE inventory_id = ? AND part_id = ?');
   const insertLineStmt = db.prepare(
@@ -79,6 +83,19 @@ function mount(db, { readJson, exactQuantity, recordInventory }) {
     }
     if (!row) return send(404, notFound);
     send(200, toInventoryJson(row));
+  }
+
+  // Every inventory, or those in the given status, by number, each with the body of the single read.
+  function list(send, status) {
+    let inventories;
+    try {
+      const rows = status === undefined ? listStmt.all() : listByStatusStmt.all(status);
+      inventories = rows.map(toInventoryJson);
+    } catch (e) {
+      console.error(`could not list the inventories, check the inventories table in the database: ${e.message}`);
+      return send(500, { error: 'could not list the inventories' });
+    }
+    send(200, inventories);
   }
 
   // Checks and writes one counted line; returns { status, body }. Runs inside a transaction.
@@ -195,14 +212,23 @@ function mount(db, { readJson, exactQuantity, recordInventory }) {
     send(200, rows);
   }
 
-  // Claims only /inventories, /inventories/:id, /inventories/:id/counts/:reference,
+  // Claims only /inventories (POST, and GET with an optional ?status=), /inventories/:id, /inventories/:id/counts/:reference,
   // /inventories/:id/differences and /inventories/:id/close; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'POST') {
         open(send);
+      } else if (req.method === 'GET') {
+        const status = new URLSearchParams(req.url.slice('/inventories'.length)).get('status');
+        if (status === null) {
+          list(send);
+        } else if (STATUSES.includes(status)) {
+          list(send, status);
+        } else {
+          send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
+        }
+      } else {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
       }
       return true;
     }

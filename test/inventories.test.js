@@ -89,9 +89,9 @@ test('an unknown or malformed inventory id answers 404', async () => {
 
 test('a wrong method on the inventory routes answers 405', async () => {
   await withServer(tmpDb(), async (request) => {
-    const list = await request('GET', '/inventories');
-    assert.equal(list.status, 405);
-    assert.equal(list.allow, 'POST');
+    const replace = await request('PUT', '/inventories');
+    assert.equal(replace.status, 405);
+    assert.equal(replace.allow, 'GET, POST');
     const remove = await request('DELETE', '/inventories/1');
     assert.equal(remove.status, 405);
     assert.equal(remove.allow, 'GET');
@@ -486,4 +486,68 @@ test('R15: a difference too large to store answers 409 and writes nothing', asyn
     assert.equal(differences.status, 200);
     assert.equal(differences.body[1].difference, -2);
   });
+});
+
+async function assertList(request, url, ids) {
+  const res = await request('GET', url);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.map((i) => i.id), ids);
+  for (const inventory of res.body) {
+    assert.deepEqual(inventory, (await request('GET', `/inventories/${inventory.id}`)).body);
+  }
+}
+
+test('R1: an empty base lists no inventory', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const res = await request('GET', '/inventories');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, []);
+  });
+});
+
+test('R1: every inventory is listed by number, as the single read gives it', async () => {
+  await withServer(tmpDb(), async (request) => {
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    await closeByRoute(request, 1);
+    // A query does not change the opening.
+    assert.equal((await request('POST', '/inventories?status=X')).status, 201);
+    await assertList(request, '/inventories', [1, 2]);
+  });
+});
+
+test('R2: ?status= keeps only that status', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const id of [1, 2]) {
+      assert.equal((await request('POST', '/inventories')).status, 201);
+      await closeByRoute(request, id);
+    }
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    await assertList(request, '/inventories?status=OUVERT', [3]);
+    await assertList(request, '/inventories?status=CL%C3%94TUR%C3%89', [1, 2]);
+    await assertList(request, '/inventories?other=1&status=OUVERT', [3]);
+    await assertList(request, '/inventories?other=1', [1, 2, 3]);
+  });
+});
+
+test('R2: an empty or unknown status answers 400', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const status of ['', 'X', 'ouvert']) {
+      const res = await request('GET', `/inventories?status=${status}`);
+      assert.equal(res.status, 400);
+      assert.deepEqual(res.body, { error: 'status must be one of OUVERT, CLÔTURÉ' });
+    }
+  });
+});
+
+test('a storage failure on the list answers 500 and logs the cause', async (t) => {
+  const dbPath = tmpDb();
+  const logged = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    // The lines refer to the inventories: they are dropped first.
+    withDb(dbPath, (db) => db.exec('DROP TABLE inventory_lines; DROP TABLE inventories'));
+    const res = await request('GET', '/inventories');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not list the inventories' });
+  });
+  assert.match(logged.mock.calls[0].arguments[0], /could not list the inventories.*no such table/);
 });
