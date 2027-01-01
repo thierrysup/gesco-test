@@ -1,10 +1,12 @@
 'use strict';
-// Quotes: create a quote for a customer and read it back with its total. Each line keeps
-// the price in force on the day of the quote. A quote never moves stock.
+// Quotes: create a quote for a customer, read it back with its total, and refuse it while
+// it is open. Each line keeps the price in force on the day of the quote. A quote never
+// moves stock.
 
 // Only these routes: any other /quotes/:id/... belongs to other modules.
 const COLLECTION = /^\/quotes(?:\?.*)?$/;
 const ITEM = /^\/quotes\/([^/?#]+)$/;
+const REFUSE = /^\/quotes\/([^/?#]+)\/refuse$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 const STATUSES = ['OUVERT', 'ACCEPTÉ', 'REFUSÉ'];
 
@@ -147,13 +149,44 @@ function mount(db, { readJson, priceToday }) {
     send(200, quote);
   }
 
-  // Claims only /quotes and /quotes/:id; returns false for any other URL.
+  // One conditional UPDATE: the WHERE clause holds the rule, so only an open quote is refused.
+  const refuseStmt = db.prepare("UPDATE quotes SET status = 'REFUSÉ' WHERE id = ? AND status = 'OUVERT'");
+
+  // seg is one raw URL segment.
+  function refuse(send, seg) {
+    const notFound = { error: `quote ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let refused;
+    let quote;
+    try {
+      refused = Number(refuseStmt.run(Number(seg)).changes) === 1;
+      // After a refusal, read only to tell an unknown quote from a wrong status.
+      quote = readQuote(Number(seg));
+    } catch (e) {
+      console.error(`could not refuse the quote, check the quotes and quote_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not refuse the quote' });
+    }
+    if (!quote) return send(404, notFound);
+    if (!refused) return send(409, { error: `cannot refuse a quote in status ${quote.status}` });
+    send(200, quote);
+  }
+
+  // Claims only /quotes, /quotes/:id and /quotes/:id/refuse; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         create(req, send);
+      }
+      return true;
+    }
+    const r = REFUSE.exec(req.url);
+    if (r) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        refuse(send, r[1]);
       }
       return true;
     }
