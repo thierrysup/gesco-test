@@ -319,7 +319,9 @@ function createServer({ dbPath }) {
     recordSale: (saleId) => stock.recordSale(saleId),
   });
   // Mounted after sales.js: quotes.sale_id references sales.
-  const quotes = require('./quotes.js').mount(db, { readJson, priceToday: prices.priceToday });
+  const quotes = require('./quotes.js').mount(db, {
+    readJson, priceToday: prices.priceToday, createDraft: sales.createDraft,
+  });
   // Mounted after sales.js, which creates the tables it reads.
   const bestSellers = require('./best-sellers.js').mount(db);
   const locations = require('./locations.js').mount(db, { readJson, lookup });

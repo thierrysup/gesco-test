@@ -252,7 +252,7 @@ test('R5: an accepted quote cannot be refused and stays unchanged', async () => 
   await withServer(dbPath, async (request) => {
     await setup(request);
     await openQuote(request);
-    // No route accepts a quote yet.
+    // Set directly: this test is about the refusal alone.
     withDb(dbPath, (db) => db.exec("UPDATE quotes SET status = 'ACCEPTÉ' WHERE id = 1"));
     const before = (await request('GET', '/quotes/1')).body;
     const res = await request('POST', '/quotes/1/refuse');
@@ -301,5 +301,128 @@ test('R5: a failed refusal answers 500, logs the cause and leaves the quote open
     assert.deepEqual(res.body, { error: 'could not refuse the quote' });
     assert.match(logged.mock.calls[0].arguments[0], /could not refuse the quote.*disk trouble/);
     assert.deepEqual((await request('GET', '/quotes/1')).body, open);
+  });
+});
+
+function assertNoSale(dbPath) {
+  assert.equal(count(dbPath, 'sales'), 0);
+  assert.equal(count(dbPath, 'sale_lines'), 0);
+}
+
+test('R6: accepting creates a draft sale at the quoted prices, even after a price change', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    const open = await openQuote(request);
+    await changePrice(request, 'A', 7, today());
+    const expected = { ...open, status: 'ACCEPTÉ', saleId: 1 };
+    const res = await request('POST', '/quotes/1/accept');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, expected);
+    assert.deepEqual((await request('GET', '/quotes/1')).body, expected);
+    const sale = await request('GET', '/sales/1');
+    assert.equal(sale.status, 200);
+    assert.deepEqual(sale.body, {
+      id: 1, customerId: open.customerId, status: 'BROUILLON', lines: open.lines, total: open.total,
+    });
+  });
+});
+
+test('R6: the quote keeps the number of its own sale', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await setup(request);
+    assert.equal((await request('POST', '/sales', quote(['B', 2]))).status, 201);
+    await openQuote(request);
+    const res = await request('POST', '/quotes/1/accept');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.saleId, 2);
+    assert.equal((await request('GET', '/quotes/1')).body.saleId, 2);
+  });
+});
+
+test('R6: accepting leaves the stock unchanged, even for more than the stock', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await addStock(request, 'A', 2);
+    await addStock(request, 'B', 5);
+    const stocks = async () => [
+      (await request('GET', '/parts/A/stock')).body,
+      (await request('GET', '/parts/B/stock')).body,
+    ];
+    const before = await stocks();
+    const movements = count(dbPath, 'stock_movements');
+    assert.equal((await request('POST', '/quotes', quote(['A', 10], ['B', 1]))).status, 201);
+    assert.equal((await request('POST', '/quotes/1/accept')).status, 200);
+    assert.deepEqual(await stocks(), before);
+    assert.equal(count(dbPath, 'stock_movements'), movements);
+  });
+});
+
+test('R6: an accepted quote cannot be accepted or refused again', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await openQuote(request);
+    const accepted = await request('POST', '/quotes/1/accept');
+    assert.equal(accepted.status, 200);
+    for (const action of ['accept', 'refuse']) {
+      const res = await request('POST', `/quotes/1/${action}`);
+      assert.equal(res.status, 409);
+      assert.deepEqual(res.body, { error: `cannot ${action} a quote in status ACCEPTÉ` });
+      assert.deepEqual((await request('GET', '/quotes/1')).body, accepted.body);
+      assert.equal(count(dbPath, 'sales'), 1);
+    }
+  });
+});
+
+test('R6: a refused quote cannot be accepted and creates no sale', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    await openQuote(request);
+    const refused = await request('POST', '/quotes/1/refuse');
+    assert.equal(refused.status, 200);
+    const res = await request('POST', '/quotes/1/accept');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'cannot accept a quote in status REFUSÉ' });
+    assert.deepEqual((await request('GET', '/quotes/1')).body, refused.body);
+    assertNoSale(dbPath);
+  });
+});
+
+test('R6: a failed acceptance answers 500 and stores neither sale nor status', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const open = await openQuote(request);
+    withDb(dbPath, (db) => db.exec(
+      "CREATE TRIGGER block BEFORE UPDATE ON quotes BEGIN SELECT RAISE(ABORT, 'disk trouble'); END"));
+    const res = await request('POST', '/quotes/1/accept');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not accept the quote' });
+    assert.match(logged.mock.calls[0].arguments[0], /could not accept the quote.*disk trouble/);
+    assert.deepEqual((await request('GET', '/quotes/1')).body, open);
+    assertNoSale(dbPath);
+    withDb(dbPath, (db) => db.exec('DROP TRIGGER block'));
+    assert.equal((await request('POST', '/quotes/1/accept')).status, 200);
+  });
+});
+
+test('R6: accepting an unknown quote answers 404 and another method answers 405', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await setup(request);
+    const open = await openQuote(request);
+    for (const seg of ['999', '0', 'abc', '1.5']) {
+      const res = await request('POST', `/quotes/${seg}/accept`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `quote ${seg} not found` });
+    }
+    const res = await request('GET', '/quotes/1/accept');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+    assert.deepEqual((await request('GET', '/quotes/1')).body, open);
+    assertNoSale(dbPath);
   });
 });
