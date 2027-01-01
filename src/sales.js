@@ -144,6 +144,14 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     send(201, sale);
   }
 
+  // A draft at the prices received, not today's: lines are [{ partId, quantity, unitCents }],
+  // already checked by the caller. Runs inside the caller's transaction; returns the sale id.
+  function createDraft(customerId, lines) {
+    const saleId = insertSaleStmt.run(customerId).lastInsertRowid;
+    for (const l of lines) insertLineStmt.run(saleId, l.partId, l.quantity, l.unitCents);
+    return Number(saleId);
+  }
+
   const draftLinesStmt = db.prepare(`SELECT l.part_id, p.reference, l.quantity
     FROM sale_lines l JOIN parts p ON p.id = l.part_id WHERE l.sale_id = ? ORDER BY l.id`);
   const setValidatedStmt = db.prepare("UPDATE sales SET status = 'VALIDÉE' WHERE id = ? AND status = 'BROUILLON'");
@@ -366,7 +374,7 @@ function mount(db, { readJson, priceToday, exactQuantity, recordSale }) {
     return true;
   }
 
-  return { handle };
+  return { handle, createDraft };
 }
 
 module.exports = { mount };

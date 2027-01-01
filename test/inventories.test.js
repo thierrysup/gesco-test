@@ -1,0 +1,230 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { createServer } = require('../src/server.js');
+
+function tmpDb() {
+  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'inventories-')), 'i.db');
+}
+function withDb(dbPath, fn) {
+  const db = new DatabaseSync(dbPath);
+  try { return fn(db); } finally { db.close(); }
+}
+const count = (dbPath) =>
+  withDb(dbPath, (db) => Number(db.prepare('SELECT COUNT(*) AS n FROM inventories').get().n));
+
+async function withServer(dbPath, fn) {
+  const server = createServer({ dbPath });
+  await new Promise((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = async (method, url, body) => {
+    // A text body is sent as it is, to send invalid JSON.
+    const payload = body === undefined || typeof body === 'string' ? body : JSON.stringify(body);
+    const res = await fetch(base + url, { method, body: payload, signal: AbortSignal.timeout(5000) });
+    return { status: res.status, body: await res.json(), allow: res.headers.get('allow') };
+  };
+  try {
+    return await fn(request);
+  } finally { await new Promise((r) => server.close(r)); }
+}
+
+test('R12: an inventory is opened and read back', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const opened = await request('POST', '/inventories');
+    assert.equal(opened.status, 201);
+    const { openedAt } = opened.body;
+    assert.equal(new Date(openedAt).toISOString(), openedAt);
+    assert.deepEqual(opened.body, { id: 1, status: 'OUVERT', openedAt, closedAt: null });
+    const read = await request('GET', '/inventories/1');
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body, opened.body);
+  });
+});
+
+test('R12: a second opening answers 409 and stores nothing, also after a restart', async () => {
+  const dbPath = tmpDb();
+  const assertRefused = async (request) => {
+    const res = await request('POST', '/inventories');
+    assert.equal(res.status, 409);
+    assert.equal(res.body.error, 'an inventory is already open');
+    assert.equal(count(dbPath), 1);
+  };
+  await withServer(dbPath, async (request) => {
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    await assertRefused(request);
+  });
+  await withServer(dbPath, assertRefused);
+});
+
+test('R12: once the inventory is CLÔTURÉ a new one can be opened', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    const closedAt = '2027-01-02T10:00:00.000Z';
+    withDb(dbPath, (db) => db.prepare("UPDATE inventories SET status = 'CLÔTURÉ', closed_at = ? WHERE id = 1")
+      .run(closedAt));
+    const next = await request('POST', '/inventories');
+    assert.equal(next.status, 201);
+    assert.equal(next.body.id, 2);
+    const first = await request('GET', '/inventories/1');
+    assert.equal(first.status, 200);
+    assert.equal(first.body.status, 'CLÔTURÉ');
+    assert.equal(first.body.closedAt, closedAt);
+  });
+});
+
+test('an unknown or malformed inventory id answers 404', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const id of ['99', '0', 'abc']) {
+      const res = await request('GET', `/inventories/${id}`);
+      assert.equal(res.status, 404);
+      assert.equal(res.body.error, `inventory ${id} not found`);
+    }
+  });
+});
+
+test('a wrong method on the inventory routes answers 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const list = await request('GET', '/inventories');
+    assert.equal(list.status, 405);
+    assert.equal(list.allow, 'POST');
+    const remove = await request('DELETE', '/inventories/1');
+    assert.equal(remove.status, 405);
+    assert.equal(remove.allow, 'GET');
+  });
+});
+
+const lines = (dbPath) => withDb(dbPath, (db) => db.prepare(
+  'SELECT inventory_id, part_id, counted_quantity, stock_at_close FROM inventory_lines ORDER BY id')
+  .all().map((r) => ({ ...r })));
+const line = (inventoryId, partId, quantity) =>
+  ({ inventory_id: inventoryId, part_id: partId, counted_quantity: quantity, stock_at_close: null });
+const closeInventory = (dbPath, id) =>
+  withDb(dbPath, (db) => db.prepare("UPDATE inventories SET status = 'CLÔTURÉ' WHERE id = ?").run(id));
+const countUrl = (id, reference) => `/inventories/${id}/counts/${encodeURIComponent(reference)}`;
+
+async function createPart(request, reference) {
+  const res = await request('POST', '/parts', { reference, designation: 'Part', price: 1 });
+  assert.equal(res.status, 201);
+}
+async function openWithParts(request, ...references) {
+  for (const reference of references) await createPart(request, reference);
+  assert.equal((await request('POST', '/inventories')).status, 201);
+}
+async function assertCount(request, id, reference, quantity, status) {
+  const res = await request('PUT', countUrl(id, reference), { quantity });
+  assert.equal(res.status, status);
+  assert.deepEqual(res.body, { inventoryId: id, partReference: reference, quantity });
+}
+async function assertError(request, url, body, status, error) {
+  const res = await request('PUT', url, body);
+  assert.equal(res.status, status);
+  assert.deepEqual(res.body, { error });
+}
+
+test('R13: a counted quantity is recorded, then corrected on the same line', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    await assertCount(request, 1, 'A', 5, 201);
+    await assertCount(request, 1, 'A', 3, 200);
+    assert.deepEqual(lines(dbPath), [line(1, 1, 3)]);
+  });
+});
+
+test('R13: there is one line per inventory and part', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A', 'B');
+    await assertCount(request, 1, 'A', 5, 201);
+    await assertCount(request, 1, 'B', 2, 201);
+    closeInventory(dbPath, 1);
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    await assertCount(request, 2, 'A', 7, 201);
+    assert.deepEqual(lines(dbPath), [line(1, 1, 5), line(1, 2, 2), line(2, 1, 7)]);
+  });
+});
+
+test('R13: 0 is accepted and the reference is URL-decoded', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await openWithParts(request, 'A', 'FILTRE 10/2');
+    await assertCount(request, 1, 'A', 0, 201);
+    await assertCount(request, 1, 'FILTRE 10/2', 4, 201);
+  });
+});
+
+test('R13: a refused quantity, body or reference encoding stores no line', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    const url = countUrl(1, 'A');
+    const badQuantity = 'quantity must be an integer from 0 to 9007199254740991';
+    for (const body of [{ quantity: -1 }, { quantity: 1.5 }, { quantity: '3' }, {},
+      { quantity: 9007199254740992 }]) {
+      await assertError(request, url, body, 400, badQuantity);
+    }
+    await assertError(request, url, 'null', 400, 'body must be a JSON object with quantity');
+    await assertError(request, url, '{', 400, 'body is not valid JSON');
+    await assertError(request, '/inventories/1/counts/%E0%A4%A', { quantity: 1 }, 400,
+      'reference is not valid URL encoding');
+    assert.deepEqual(lines(dbPath), []);
+  });
+});
+
+test('R13: counting in an unknown inventory or for an unknown part answers 404', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    for (const id of ['99', 'abc']) {
+      await assertError(request, countUrl(id, 'A'), { quantity: 1 }, 404, `inventory ${id} not found`);
+    }
+    await assertError(request, countUrl(1, 'NOPE'), { quantity: 1 }, 404, 'part NOPE not found');
+    assert.deepEqual(lines(dbPath), []);
+  });
+});
+
+test('R13: a CLÔTURÉ inventory answers 409 and keeps its counts', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A', 'B');
+    await assertCount(request, 1, 'A', 5, 201);
+    closeInventory(dbPath, 1);
+    for (const reference of ['A', 'B']) {
+      await assertError(request, countUrl(1, reference), { quantity: 9 }, 409, 'inventory 1 is not open');
+    }
+    assert.deepEqual(lines(dbPath), [line(1, 1, 5)]);
+  });
+});
+
+test('R13: recording and correcting a count leaves the stock unchanged', async () => {
+  const dbPath = tmpDb();
+  const movements = () => withDb(dbPath, (db) =>
+    Number(db.prepare('SELECT COUNT(*) AS n FROM stock_movements').get().n));
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    const declared = await request('POST', '/parts/A/stock/adjustments',
+      { quantity: 4, reason: 'AUTRE', comment: 'initial stock', author: 'alice' });
+    assert.equal(declared.status, 201);
+    const approved = await request('POST', `/stock-adjustments/${declared.body.id}/approve`, { author: 'bob' });
+    assert.equal(approved.status, 200);
+    const before = await request('GET', '/parts/A/stock');
+    assert.equal(before.status, 200);
+    assert.equal(movements(), 1);
+    await assertCount(request, 1, 'A', 9, 201);
+    await assertCount(request, 1, 'A', 1, 200);
+    assert.deepEqual((await request('GET', '/parts/A/stock')).body, before.body);
+    assert.equal(movements(), 1);
+  });
+});
+
+test('a wrong method on the count route answers 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const res = await request('GET', countUrl(1, 'A'));
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'PUT');
+  });
+});
