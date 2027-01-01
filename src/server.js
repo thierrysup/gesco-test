@@ -327,6 +327,8 @@ function createServer({ dbPath }) {
   // function reads it only when a receipt is stored.
   const purchaseOrders = require('./purchase-orders.js')
     .mount(db, (orderId, lines) => stock.recordReceipt(orderId, lines));
+  // inventories before stock: stock.js is to read its tables.
+  const inventories = require('./inventories.js').mount(db);
   const stock = require('./stock.js').mount(db, lookup);
   const unsoldParts = require('./unsold-parts.js').mount(db, { exactQuantity: stock.exactQuantity });
   const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
@@ -415,6 +417,7 @@ function createServer({ dbPath }) {
     if (quotes.handle(req, send)) return;
     if (returns.handle(req, send)) return;
     if (bestSellers.handle(req, send)) return;
+    if (inventories.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));
     if (req.method !== 'POST') {
