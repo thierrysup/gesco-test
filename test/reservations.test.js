@@ -173,6 +173,75 @@ test('R8: a storage failure answers 500 and logs the cause', async (t) => {
   });
 });
 
+const cancel = (request, id) => request('POST', `/reservations/${id}/cancel`);
+
+test('R9: cancelling an active reservation makes its quantity available again', async () => {
+  await withStock(async ({ request, reserve }) => {
+    assert.equal((await reserve(10)).status, 201);
+    assert.equal((await reserve(1)).status, 409);
+    const before = (await request('GET', '/parts/P1/stock')).body;
+    const res = await cancel(request, 1);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { id: 1, customerId: 1, partReference: 'P1', quantity: 10, status: 'ANNULÉE' });
+    assert.deepEqual((await request('GET', '/parts/P1/stock')).body, before);
+    assert.equal((await reserve(10)).status, 201);
+  });
+});
+
+test('R9: cancelling one reservation frees only its quantity', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    assert.equal((await reserve(4)).status, 201);
+    assert.equal((await reserve(6)).status, 201);
+    assert.equal((await cancel(request, 1)).status, 200);
+    assert.deepEqual(rows(dbPath).map((r) => r.status), ['ANNULÉE', 'ACTIVE']);
+    assert.equal((await reserve(5)).status, 409);
+    assert.equal((await reserve(4)).status, 201);
+  });
+});
+
+test('R9: a second cancellation answers 409 and changes nothing', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    assert.equal((await reserve(3)).status, 201);
+    assert.equal((await cancel(request, 1)).status, 200);
+    const stored = rows(dbPath);
+    const res = await cancel(request, 1);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.error, 'cannot cancel a reservation in status ANNULÉE');
+    assert.deepEqual(rows(dbPath), stored);
+  });
+});
+
+test('R9: cancelling an unknown or malformed id answers 404', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    assert.equal((await reserve(3)).status, 201);
+    for (const id of ['99', 'abc', '0', '01']) {
+      const res = await cancel(request, id);
+      assert.equal(res.status, 404, id);
+      assert.equal(res.body.error, `reservation ${id} not found`);
+    }
+    assert.deepEqual(rows(dbPath).map((r) => r.status), ['ACTIVE']);
+  });
+});
+
+test('R9: a method other than POST on the cancellation answers 405 with Allow', async () => {
+  await withStock(async ({ request }) => {
+    const res = await request('GET', '/reservations/1/cancel');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+  });
+});
+
+test('R9: a storage failure on cancellation answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withStock(async ({ request, dbPath }) => {
+    withDb(dbPath, (db) => db.exec('DROP TABLE reservations'));
+    const res = await cancel(request, 1);
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not cancel the reservation');
+    assert.match(log.mock.calls[0].arguments[0], /^could not cancel the reservation, check .*no such table/);
+  });
+});
+
 const listed = (id, customerId, partReference, quantity) =>
   ({ id, customerId, partReference, quantity, status: 'ACTIVE' });
 

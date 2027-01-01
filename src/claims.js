@@ -1,10 +1,13 @@
 'use strict';
-// Claims on purchase orders: record one with its reason, read it back, close it with a response.
+// Claims on purchase orders: record one with its reason, read it back, list them,
+// optionally by status, close one with a response, and count them per supplier
+// (GET /claims/summary).
 
+const COLLECTION = /^\/claims(?:\?.*)?$/;
 // One segment only: of the sub-paths of a claim, only /close is claimed here.
 const ITEM = /^\/claims\/([^/?#]+)$/;
 const CLOSE = /^\/claims\/([^/?#]+)\/close$/;
-// The two statuses of a claim, for the CHECK.
+// The two statuses of a claim, for the CHECK and the list filter.
 const STATUSES = ['OUVERTE', 'CLÔTURÉE'];
 
 function validateClaim(body) {
@@ -44,8 +47,18 @@ function mount(db, { readJson }) {
   const selectOrderStmt = db.prepare('SELECT id FROM purchase_orders WHERE id = ?');
   const insertStmt = db.prepare('INSERT INTO claims(order_id, reason) VALUES (?, ?)');
   const selectStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims WHERE id = ?');
+  const listStmt = db.prepare('SELECT id, order_id, reason, status, response FROM claims ORDER BY id');
+  const listByStatusStmt = db.prepare(
+    'SELECT id, order_id, reason, status, response FROM claims WHERE status = ? ORDER BY id');
   // One conditional UPDATE: the WHERE clause holds the rule, so a closed claim never changes.
   const closeStmt = db.prepare("UPDATE claims SET status = 'CLÔTURÉE', response = ? WHERE id = ? AND status = 'OUVERTE'");
+
+  // Open and closed claims both count. COUNT(c.id) keeps at 0 a supplier with no
+  // order, or with orders and no claim.
+  const summaryStmt = db.prepare(`SELECT s.id, s.name, COUNT(c.id) AS n FROM suppliers s
+    LEFT JOIN purchase_orders o ON o.supplier_id = s.id
+    LEFT JOIN claims c ON c.order_id = o.id
+    GROUP BY s.id ORDER BY s.id`);
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -83,6 +96,30 @@ function mount(db, { readJson }) {
     send(200, toClaimJson(row));
   }
 
+  function summary(send) {
+    let rows;
+    try {
+      rows = summaryStmt.all();
+    } catch (e) {
+      console.error(`could not read the claims summary, check the suppliers, purchase_orders and claims tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the claims summary' });
+    }
+    send(200, rows.map((r) => ({ supplierId: Number(r.id), name: r.name, claims: Number(r.n) })));
+  }
+
+  // Every claim, or those in the given status, by number, each with the body of the single read.
+  function list(send, status) {
+    let claims;
+    try {
+      const rows = status === undefined ? listStmt.all() : listByStatusStmt.all(status);
+      claims = rows.map(toClaimJson);
+    } catch (e) {
+      console.error(`could not list the claims, check the claims table in the database: ${e.message}`);
+      return send(500, { error: 'could not list the claims' });
+    }
+    send(200, claims);
+  }
+
   // seg is one raw URL segment.
   async function close(req, send, seg) {
     const notFound = { error: `claim ${seg} not found` };
@@ -109,13 +146,24 @@ function mount(db, { readJson }) {
     send(200, toClaimJson(row));
   }
 
-  // Claims only /claims, /claims/:id and /claims/:id/close; returns false for any other URL.
+  // Claims only /claims (POST, and GET with an optional ?status=), /claims/summary,
+  // /claims/:id and /claims/:id/close; returns false for any other URL.
   function handle(req, send) {
-    if (req.url === '/claims') {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+    if (COLLECTION.test(req.url)) {
+      if (req.method === 'POST') {
         create(req, send);
+      } else if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
+      } else {
+        // The query is what follows the first "?", empty without one.
+        const status = new URLSearchParams(req.url.slice('/claims'.length)).get('status');
+        if (status === null) {
+          list(send);
+        } else if (STATUSES.includes(status)) {
+          list(send, status);
+        } else {
+          send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
+        }
       }
       return true;
     }
@@ -125,6 +173,15 @@ function mount(db, { readJson }) {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         close(req, send, c[1]);
+      }
+      return true;
+    }
+    // Before the /:id pattern, which would read "summary" as a claim number.
+    if (req.url === '/claims/summary') {
+      if (req.method === 'GET') {
+        summary(send);
+      } else {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       }
       return true;
     }

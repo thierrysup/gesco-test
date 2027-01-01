@@ -216,6 +216,145 @@ test('R4: an unknown quote answers 404 and other methods answer 405', async () =
   });
 });
 
+// Creates one quote per status given, then sets the status directly in the database.
+async function quotesWithStatuses(dbPath, request, statuses) {
+  await setup(request);
+  for (const status of statuses) {
+    const created = await request('POST', '/quotes', quote(['A', 1]));
+    assert.equal(created.status, 201);
+    withDb(dbPath, (db) => db.prepare('UPDATE quotes SET status = ? WHERE id = ?').run(status, created.body.id));
+  }
+}
+async function assertSummary(request, url, expected) {
+  const res = await request('GET', url);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, expected);
+}
+
+test('R22: the summary of no quote has zero counts and a null accepted share', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await assertSummary(request, '/quotes/summary',
+      { total: 0, byStatus: { OUVERT: 0, 'ACCEPTÉ': 0, 'REFUSÉ': 0 }, acceptedShare: null });
+  });
+});
+
+test('R22: with only open quotes the accepted share is null', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await quotesWithStatuses(dbPath, request, ['OUVERT', 'OUVERT']);
+    await assertSummary(request, '/quotes/summary',
+      { total: 2, byStatus: { OUVERT: 2, 'ACCEPTÉ': 0, 'REFUSÉ': 0 }, acceptedShare: null });
+  });
+});
+
+test('R22: the accepted share counts answered quotes only', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await quotesWithStatuses(dbPath, request, ['OUVERT', 'ACCEPTÉ', 'REFUSÉ', 'OUVERT', 'REFUSÉ']);
+    await assertSummary(request, '/quotes/summary',
+      { total: 5, byStatus: { OUVERT: 2, 'ACCEPTÉ': 1, 'REFUSÉ': 2 }, acceptedShare: 1 / 3 });
+  });
+});
+
+test('R22: /quotes/summary is a route of its own, not a quote number', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await quotesWithStatuses(dbPath, request, ['ACCEPTÉ']);
+    await assertSummary(request, '/quotes/summary?x=1',
+      { total: 1, byStatus: { OUVERT: 0, 'ACCEPTÉ': 1, 'REFUSÉ': 0 }, acceptedShare: 1 });
+    const post = await request('POST', '/quotes/summary');
+    assert.equal(post.status, 405);
+    assert.equal(post.allow, 'GET');
+    const read = await request('GET', '/quotes/1');
+    assert.equal(read.status, 200);
+    assert.equal(read.body.id, 1);
+  });
+});
+
+test('R22: a failed summary read answers 500 and logs the cause', async (t) => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    const log = t.mock.method(console, 'error', () => {});
+    withDb(dbPath, (db) => db.exec('ALTER TABLE quotes RENAME COLUMN status TO state'));
+    const res = await request('GET', '/quotes/summary');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not summarise the quotes' });
+    assert.equal(log.mock.callCount(), 1);
+    assert.match(log.mock.calls[0].arguments[0], /could not summarise the quotes.*status/);
+  });
+});
+
+// Five quotes, ids 1 to 5, their statuses interleaved directly in the database.
+async function fiveQuotes(dbPath, request) {
+  await setup(request);
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await request('POST', '/quotes', quote(['B', i + 1]))).status, 201);
+  }
+  const statuses = ['OUVERT', 'REFUSÉ', 'ACCEPTÉ', 'OUVERT', 'REFUSÉ'];
+  withDb(dbPath, (db) => {
+    const update = db.prepare('UPDATE quotes SET status = ? WHERE id = ?');
+    statuses.forEach((status, i) => update.run(status, i + 1));
+  });
+}
+const ids = (res) => res.body.map((q) => q.id);
+
+test('R7: all quotes are listed by number, each as its single read', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await fiveQuotes(dbPath, request);
+    const res = await request('GET', '/quotes');
+    assert.equal(res.status, 200);
+    assert.deepEqual(ids(res), [1, 2, 3, 4, 5]);
+    for (const item of res.body) {
+      assert.deepEqual(item, (await request('GET', `/quotes/${item.id}`)).body);
+    }
+  });
+});
+
+test('R7: ?status= keeps only the quotes of that status, by number', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await fiveQuotes(dbPath, request);
+    const cases = [
+      ['OUVERT', 'OUVERT', [1, 4]],
+      ['ACCEPT%C3%89', 'ACCEPTÉ', [3]],
+      ['REFUS%C3%89', 'REFUSÉ', [2, 5]],
+    ];
+    for (const [encoded, status, expected] of cases) {
+      const res = await request('GET', `/quotes?status=${encoded}`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(ids(res), expected);
+      assert.ok(res.body.every((q) => q.status === status));
+    }
+  });
+});
+
+test('R7: a list with no matching quote is empty', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const none = await request('GET', '/quotes');
+    assert.equal(none.status, 200);
+    assert.deepEqual(none.body, []);
+    await setup(request);
+    assert.equal((await request('POST', '/quotes', quote(['B', 1]))).status, 201);
+    const refused = await request('GET', '/quotes?status=REFUS%C3%89');
+    assert.equal(refused.status, 200);
+    assert.deepEqual(refused.body, []);
+  });
+});
+
+test('R7: an unknown status answers 400, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const status of ['PAYE', 'ouvert', '']) {
+      const res = await request('GET', `/quotes?status=${status}`);
+      assert.equal(res.status, 400);
+      assert.deepEqual(res.body, { error: 'status must be one of OUVERT, ACCEPTÉ, REFUSÉ' });
+    }
+    const res = await request('PUT', '/quotes');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET, POST');
+  });
+});
+
 // Creates an open quote and returns its body.
 async function openQuote(request) {
   const created = await request('POST', '/quotes', quote(['A', 3], ['B', 1]));
