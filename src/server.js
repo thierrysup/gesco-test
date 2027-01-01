@@ -310,7 +310,6 @@ function createServer({ dbPath }) {
   // customers, then sales, before stock: sales references customers, and foreign keys
   // are enforced.
   const customers = require('./customers.js').mount(db, { readJson });
-  const vehicles = require('./vehicles.js').mount(db, { readJson });
   // stock is mounted later: the arrows read it only when a sale is validated.
   const sales = require('./sales.js').mount(db, {
     readJson,
@@ -319,17 +318,30 @@ function createServer({ dbPath }) {
     recordSale: (saleId) => stock.recordSale(saleId),
   });
   // Mounted after sales.js: quotes.sale_id references sales.
-  const quotes = require('./quotes.js').mount(db, { readJson, priceToday: prices.priceToday });
+  const quotes = require('./quotes.js').mount(db, {
+    readJson, priceToday: prices.priceToday, createDraft: sales.createDraft,
+  });
   // Mounted after sales.js, which creates the tables it reads.
   const bestSellers = require('./best-sellers.js').mount(db);
+  const bestCustomers = require('./best-customers.js').mount(db);
   const locations = require('./locations.js').mount(db, { readJson, lookup });
   // stock is mounted after purchase orders, whose tables it reads, so the arrow
   // function reads it only when a receipt is stored.
   const purchaseOrders = require('./purchase-orders.js')
     .mount(db, (orderId, lines) => stock.recordReceipt(orderId, lines));
-  // inventories before stock: stock.js is to read its tables.
-  const inventories = require('./inventories.js').mount(db);
+  // Mounted after purchase orders, whose table it references.
+  const claims = require('./claims.js').mount(db, { readJson });
+  // inventories before stock: stock.js references and reads its tables.
+  const inventories = require('./inventories.js').mount(db, {
+    readJson,
+    exactQuantity: (partId) => stock.exactQuantity(partId),
+    recordInventory: (id) => stock.recordInventory(id),
+  });
   const stock = require('./stock.js').mount(db, lookup);
+  const vehicles = require('./vehicles.js')
+    .mount(db, { readJson, priceToday: prices.priceToday, exactQuantity: stock.exactQuantity });
+  // After customers.js and stock.js, whose tables and quantities it reads.
+  const reservations = require('./reservations.js').mount(db, { readJson, exactQuantity: stock.exactQuantity });
   const unsoldParts = require('./unsold-parts.js').mount(db, { exactQuantity: stock.exactQuantity });
   const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
@@ -417,6 +429,9 @@ function createServer({ dbPath }) {
     if (quotes.handle(req, send)) return;
     if (returns.handle(req, send)) return;
     if (bestSellers.handle(req, send)) return;
+    if (bestCustomers.handle(req, send)) return;
+    if (reservations.handle(req, send)) return;
+    if (claims.handle(req, send)) return;
     if (inventories.handle(req, send)) return;
     if (partList.handle(req, send)) return;
     if (req.url !== '/parts') return lookup(req, prices.wrapLookupSend(send));

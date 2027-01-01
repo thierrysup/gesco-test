@@ -346,8 +346,8 @@ test('R8: receiving a model line creates no movement', async () => {
   });
 });
 
-// The ledger as the previous versions left it. Keep both literal: a table made by the
-// current code is not rebuilt.
+// The ledger as older versions left it. Keep both literal: a table made by the current
+// code is not rebuilt.
 const BEFORE_SALES = `CREATE TABLE stock_movements(
     id INTEGER PRIMARY KEY,
     part_id INTEGER NOT NULL REFERENCES parts(id),
@@ -555,4 +555,136 @@ test('S11: the stock shows sales and returns with their sale, and adds them exac
     id: returned.id, type: 'RETOUR', quantity: 2, orderId: null, lineId: null,
     date: '2026-03-01T08:00:00.000Z', saleId: 1, saleLineId: 1,
   });
+});
+
+// The ledger as the version before the inventories left it. Keep it literal.
+const BEFORE_INVENTORIES = `CREATE TABLE stock_movements(
+    id INTEGER PRIMARY KEY,
+    part_id INTEGER NOT NULL REFERENCES parts(id),
+    type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    order_id INTEGER REFERENCES purchase_orders(id),
+    line_id INTEGER REFERENCES purchase_order_lines(id),
+    recorded_at TEXT,
+    adjustment_id INTEGER UNIQUE REFERENCES stock_adjustments(id),
+    sale_line_id INTEGER REFERENCES sale_lines(id),
+    return_id INTEGER UNIQUE REFERENCES sale_returns(id),
+    CHECK((type = 'RECEPTION' AND quantity > 0
+        AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NULL AND return_id IS NULL)
+      OR (type = 'AJUSTEMENT' AND quantity <> 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL
+        AND sale_line_id IS NULL AND return_id IS NULL)
+      OR (type = 'VENTE' AND quantity < 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NOT NULL AND return_id IS NULL)
+      OR (type = 'RETOUR' AND quantity > 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NOT NULL AND return_id IS NOT NULL)))`;
+const OLD_LEDGER_COLUMNS = 'id, part_id, type, quantity, order_id, line_id, recorded_at, adjustment_id, '
+  + 'sale_line_id, return_id';
+
+// salesDatabase with today's ledger: receipts, an adjustment, a sale and a return, with
+// gaps between the ids.
+async function currentLedger() {
+  const dbPath = await salesDatabase();
+  exec(dbPath, `DROP TABLE stock_movements; ${BEFORE_INVENTORIES}; ${LEDGER_OBJECTS}
+    UPDATE purchase_order_lines SET received_quantity = 11 WHERE id = 1;
+    INSERT INTO stock_adjustments VALUES
+      (1, 1, -3, 'CASSE', 'Tombées', 'Paul', 'VALIDE', '2026-01-05T08:00:00.000Z', 'Marie', '2026-01-05T09:00:00.000Z');
+    INSERT INTO stock_movements VALUES
+      (2, 1, 'RECEPTION', 4, 1, 1, NULL, NULL, NULL, NULL),
+      (7, 1, 'RECEPTION', 7, 1, 1, '2026-01-15T08:30:00.000Z', NULL, NULL, NULL),
+      (9, 1, 'AJUSTEMENT', -3, NULL, NULL, '2026-01-05T09:00:00.000Z', 1, NULL, NULL),
+      (12, 1, 'VENTE', -5, NULL, NULL, '2026-02-01T09:00:00.000Z', NULL, 1, NULL),
+      (20, 1, 'RETOUR', 2, NULL, NULL, '2026-03-01T08:00:00.000Z', NULL, 1, 1);`);
+  return dbPath;
+}
+const schemaVersion = (dbPath) => all(dbPath, 'PRAGMA schema_version')[0].schema_version;
+
+test('S15: today\'s ledger is rebuilt once with the same movements and ids', async () => {
+  const dbPath = await currentLedger();
+  const rows = movementRows(dbPath, OLD_LEDGER_COLUMNS);
+  assert.equal(rows.length, 5);
+  assert.equal((await withServer(dbPath, (api) => api.stock('A'))).quantity, 5);
+  const version = schemaVersion(dbPath);
+  assert.equal((await withServer(dbPath, (api) => api.stock('A'))).quantity, 5);
+  assert.equal(schemaVersion(dbPath), version, 'the second start rebuilds nothing');
+  assert.deepEqual(movementRows(dbPath, OLD_LEDGER_COLUMNS), rows);
+  assert.deepEqual(movementRows(dbPath, 'inventory_line_id'), rows.map(() => ({ inventory_line_id: null })));
+  assert.deepEqual(ledgerObjects(dbPath).map((o) => [o.type, o.name]), [
+    ['table', 'stock_movements'],
+    ['trigger', 'stock_movements_no_delete'],
+    ['trigger', 'stock_movements_no_update'],
+    ['index', 'stock_movements_part'],
+  ]);
+});
+
+test('S15: a failed rebuild of today\'s ledger leaves it intact', async () => {
+  const dbPath = await currentLedger();
+  exec(dbPath, `PRAGMA ignore_check_constraints = ON;
+    INSERT INTO stock_movements VALUES (30, 1, 'INCONNU', 1, 1, 1, NULL, NULL, NULL, NULL);`);
+  const before = { rows: movementRows(dbPath), objects: ledgerObjects(dbPath) };
+  assert.throws(() => createServer({ dbPath }), /CHECK constraint failed/);
+  assert.deepEqual({ rows: movementRows(dbPath), objects: ledgerObjects(dbPath) }, before);
+});
+
+// Inventory 1 is closed: line 1 (part A, counted 3 for 5) and line 2 (part B, counted 4 for 4).
+const CLOSED_INVENTORY = `
+  INSERT INTO inventories VALUES (1, 'CLÔTURÉ', '2026-04-01T08:00:00.000Z', '2026-04-01T18:00:00.000Z');
+  INSERT INTO inventory_lines VALUES (1, 1, 1, 3, 5), (2, 1, 2, 4, 4);`;
+
+test('S15: the ledger accepts an inventory movement, and refuses other shapes', async () => {
+  const dbPath = await currentLedger();
+  await withServer(dbPath, () => {});
+  exec(dbPath, CLOSED_INVENTORY);
+  const insert = (fields) => {
+    const row = {
+      part_id: 1, type: null, quantity: null, order_id: null, line_id: null,
+      adjustment_id: null, sale_line_id: null, return_id: null, inventory_line_id: null, ...fields,
+    };
+    withDb(dbPath, (db) => db.prepare(`INSERT INTO stock_movements(${Object.keys(row).join(', ')})
+      VALUES (${Object.keys(row).map(() => '?').join(', ')})`).run(...Object.values(row)));
+  };
+  const inventory = { type: 'INVENTAIRE', quantity: -2, inventory_line_id: 1 };
+  const refused = [
+    { ...inventory, quantity: 0 }, { ...inventory, inventory_line_id: null },
+    ...[{ order_id: 1 }, { line_id: 1 }, { adjustment_id: 1 }, { sale_line_id: 1 }, { return_id: 2 }]
+      .map((link) => ({ ...inventory, ...link })),
+    { type: 'RECEPTION', quantity: 1, order_id: 1, line_id: 1, inventory_line_id: 1 },
+    { type: 'AJUSTEMENT', quantity: -1, adjustment_id: 1, inventory_line_id: 1 },
+    { type: 'VENTE', quantity: -1, sale_line_id: 1, inventory_line_id: 1 },
+    { type: 'RETOUR', quantity: 1, sale_line_id: 1, return_id: 2, inventory_line_id: 1 },
+  ];
+  for (const fields of refused) {
+    assert.throws(() => insert(fields), /CHECK constraint failed/, JSON.stringify(fields));
+  }
+  insert(inventory);
+  insert({ ...inventory, part_id: 2, quantity: 2, inventory_line_id: 2 });
+  assert.throws(() => insert(inventory), /UNIQUE constraint failed/);
+  assert.equal(countMovements(dbPath), 7);
+});
+
+test('S15: recordInventory stores the differences of a closed inventory, inside the caller\'s transaction', async () => {
+  const dbPath = await salesDatabase();
+  exec(dbPath, CLOSED_INVENTORY);
+  exec(dbPath, `INSERT INTO inventories VALUES (2, 'OUVERT', '2026-05-01T08:00:00.000Z', NULL);
+    INSERT INTO inventory_lines VALUES (3, 2, 1, 3, 5);`);
+  withStock(dbPath, (stock, db) => {
+    for (const id of [2, 99]) {
+      assert.throws(() => stock.recordInventory(id), new RegExp(`inventory ${id}: no stock movement`));
+    }
+    db.exec('UPDATE inventory_lines SET stock_at_close = NULL WHERE id = 2');
+    assert.throws(() => stock.recordInventory(1), /inventory 1: no stock movement/);
+    db.exec('UPDATE inventory_lines SET stock_at_close = 4 WHERE id = 2');
+    assert.equal(countMovements(dbPath), 0);
+    db.exec('BEGIN');
+    stock.recordInventory(1);
+    db.exec('ROLLBACK');
+    assert.equal(countMovements(dbPath), 0);
+    stock.recordInventory(1);
+  });
+  assert.deepEqual(movementRows(dbPath, 'part_id, type, quantity, inventory_line_id, recorded_at'), [
+    { part_id: 1, type: 'INVENTAIRE', quantity: -2, inventory_line_id: 1, recorded_at: '2026-04-01T18:00:00.000Z' },
+  ]);
 });
