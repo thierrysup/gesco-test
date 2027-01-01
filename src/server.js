@@ -310,7 +310,6 @@ function createServer({ dbPath }) {
   // customers, then sales, before stock: sales references customers, and foreign keys
   // are enforced.
   const customers = require('./customers.js').mount(db, { readJson });
-  const vehicles = require('./vehicles.js').mount(db, { readJson });
   // stock is mounted later: the arrows read it only when a sale is validated.
   const sales = require('./sales.js').mount(db, {
     readJson,
@@ -330,6 +329,8 @@ function createServer({ dbPath }) {
   // inventories before stock: stock.js is to read its tables.
   const inventories = require('./inventories.js').mount(db);
   const stock = require('./stock.js').mount(db, lookup);
+  const vehicles = require('./vehicles.js')
+    .mount(db, { readJson, priceToday: prices.priceToday, exactQuantity: stock.exactQuantity });
   const unsoldParts = require('./unsold-parts.js').mount(db, { exactQuantity: stock.exactQuantity });
   const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
