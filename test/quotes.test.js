@@ -215,3 +215,74 @@ test('R4: an unknown quote answers 404 and other methods answer 405', async () =
     }
   });
 });
+
+// Five quotes, ids 1 to 5, their statuses interleaved directly in the database.
+async function fiveQuotes(dbPath, request) {
+  await setup(request);
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await request('POST', '/quotes', quote(['B', i + 1]))).status, 201);
+  }
+  const statuses = ['OUVERT', 'REFUSÉ', 'ACCEPTÉ', 'OUVERT', 'REFUSÉ'];
+  withDb(dbPath, (db) => {
+    const update = db.prepare('UPDATE quotes SET status = ? WHERE id = ?');
+    statuses.forEach((status, i) => update.run(status, i + 1));
+  });
+}
+const ids = (res) => res.body.map((q) => q.id);
+
+test('R7: all quotes are listed by number, each as its single read', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await fiveQuotes(dbPath, request);
+    const res = await request('GET', '/quotes');
+    assert.equal(res.status, 200);
+    assert.deepEqual(ids(res), [1, 2, 3, 4, 5]);
+    for (const item of res.body) {
+      assert.deepEqual(item, (await request('GET', `/quotes/${item.id}`)).body);
+    }
+  });
+});
+
+test('R7: ?status= keeps only the quotes of that status, by number', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await fiveQuotes(dbPath, request);
+    const cases = [
+      ['OUVERT', 'OUVERT', [1, 4]],
+      ['ACCEPT%C3%89', 'ACCEPTÉ', [3]],
+      ['REFUS%C3%89', 'REFUSÉ', [2, 5]],
+    ];
+    for (const [encoded, status, expected] of cases) {
+      const res = await request('GET', `/quotes?status=${encoded}`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(ids(res), expected);
+      assert.ok(res.body.every((q) => q.status === status));
+    }
+  });
+});
+
+test('R7: a list with no matching quote is empty', async () => {
+  await withServer(tmpDb(), async (request) => {
+    const none = await request('GET', '/quotes');
+    assert.equal(none.status, 200);
+    assert.deepEqual(none.body, []);
+    await setup(request);
+    assert.equal((await request('POST', '/quotes', quote(['B', 1]))).status, 201);
+    const refused = await request('GET', '/quotes?status=REFUS%C3%89');
+    assert.equal(refused.status, 200);
+    assert.deepEqual(refused.body, []);
+  });
+});
+
+test('R7: an unknown status answers 400, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const status of ['PAYE', 'ouvert', '']) {
+      const res = await request('GET', `/quotes?status=${status}`);
+      assert.equal(res.status, 400);
+      assert.deepEqual(res.body, { error: 'status must be one of OUVERT, ACCEPTÉ, REFUSÉ' });
+    }
+    const res = await request('PUT', '/quotes');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET, POST');
+  });
+});

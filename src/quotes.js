@@ -1,6 +1,7 @@
 'use strict';
-// Quotes: create a quote for a customer and read it back with its total. Each line keeps
-// the price in force on the day of the quote. A quote never moves stock.
+// Quotes: create a quote for a customer, read it back with its total and list the quotes,
+// optionally by status. Each line keeps the price in force on the day of the quote.
+// A quote never moves stock.
 
 // Only these routes: any other /quotes/:id/... belongs to other modules.
 const COLLECTION = /^\/quotes(?:\?.*)?$/;
@@ -64,6 +65,9 @@ function mount(db, { readJson, priceToday }) {
   const quoteStmt = db.prepare('SELECT id, customer_id, status, sale_id FROM quotes WHERE id = ?');
   const linesStmt = db.prepare(`SELECT p.reference, l.quantity, l.unit_price_cents
     FROM quote_lines l JOIN parts p ON p.id = l.part_id WHERE l.quote_id = ? ORDER BY l.id`);
+  // The id is the number of the quote.
+  const quoteIdsStmt = db.prepare('SELECT id FROM quotes ORDER BY id');
+  const quoteIdsByStatusStmt = db.prepare('SELECT id FROM quotes WHERE status = ? ORDER BY id');
 
   // The one builder of the quote body; null for an unknown id. Sums in cents, returns euros.
   function readQuote(id) {
@@ -147,13 +151,38 @@ function mount(db, { readJson, priceToday }) {
     send(200, quote);
   }
 
-  // Claims only /quotes and /quotes/:id; returns false for any other URL.
+  // Every quote, or those in the given status, by number, each with the body of the single read.
+  function list(send, status) {
+    let quotes;
+    try {
+      const rows = status === undefined ? quoteIdsStmt.all() : quoteIdsByStatusStmt.all(status);
+      quotes = rows.map((row) => readQuote(Number(row.id)));
+    } catch (e) {
+      console.error(`could not read the quotes, check the quotes and quote_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the quotes' });
+    }
+    send(200, quotes);
+  }
+
+  // Claims only /quotes and /quotes/:id; returns false for any other URL, and for a GET on
+  // /quotes with a query that has no status.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
-      if (req.method !== 'POST') {
-        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
-      } else {
+      if (req.method === 'POST') {
         create(req, send);
+      } else if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET or POST' }, { Allow: 'GET, POST' });
+      } else if (req.url === '/quotes') {
+        list(send);
+      } else {
+        const query = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+        if (!query.has('status')) return false;
+        const status = query.get('status');
+        if (STATUSES.includes(status)) {
+          list(send, status);
+        } else {
+          send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
+        }
       }
       return true;
     }
