@@ -1,11 +1,14 @@
 'use strict';
-// Quotes: create a quote for a customer, read it back with its total and list the quotes,
-// optionally by status. Each line keeps the price in force on the day of the quote.
-// A quote never moves stock.
+// Quotes: create a quote for a customer, read it back with its total, list the quotes,
+// optionally by status, and accept or refuse one while it is open. Each line keeps the price
+// in force on the day of the quote. Accepting creates a draft sale at those prices. A quote
+// never moves stock.
 
 // Only these routes: any other /quotes/:id/... belongs to other modules.
 const COLLECTION = /^\/quotes(?:\?.*)?$/;
 const ITEM = /^\/quotes\/([^/?#]+)$/;
+const REFUSE = /^\/quotes\/([^/?#]+)\/refuse$/;
+const ACCEPT = /^\/quotes\/([^/?#]+)\/accept$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 const STATUSES = ['OUVERT', 'ACCEPTÉ', 'REFUSÉ'];
 
@@ -41,7 +44,7 @@ function validateQuote(body) {
   return { quote: { customerId, lines: out } };
 }
 
-function mount(db, { readJson, priceToday }) {
+function mount(db, { readJson, priceToday, createDraft }) {
   // All the statuses and sale_id are there from the start: SQLite cannot widen a CHECK
   // in place.
   const statusList = STATUSES.map((s) => `'${s}'`).join(',');
@@ -164,8 +167,65 @@ function mount(db, { readJson, priceToday }) {
     send(200, quotes);
   }
 
-  // Claims only /quotes and /quotes/:id; returns false for any other URL, and for a GET on
-  // /quotes with a query that has no status.
+  // One conditional UPDATE: the WHERE clause holds the rule, so only an open quote is refused.
+  const refuseStmt = db.prepare("UPDATE quotes SET status = 'REFUSÉ' WHERE id = ? AND status = 'OUVERT'");
+
+  // seg is one raw URL segment.
+  function refuse(send, seg) {
+    const notFound = { error: `quote ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let refused;
+    let quote;
+    try {
+      refused = Number(refuseStmt.run(Number(seg)).changes) === 1;
+      // After a refusal, read only to tell an unknown quote from a wrong status.
+      quote = readQuote(Number(seg));
+    } catch (e) {
+      console.error(`could not refuse the quote, check the quotes and quote_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not refuse the quote' });
+    }
+    if (!quote) return send(404, notFound);
+    if (!refused) return send(409, { error: `cannot refuse a quote in status ${quote.status}` });
+    send(200, quote);
+  }
+
+  const quoteLinesStmt = db.prepare(
+    'SELECT part_id, quantity, unit_price_cents FROM quote_lines WHERE quote_id = ? ORDER BY id');
+  const setAcceptedStmt = db.prepare(
+    "UPDATE quotes SET status = 'ACCEPTÉ', sale_id = ? WHERE id = ? AND status = 'OUVERT'");
+
+  // The draft sale and the quote change together. Runs inside the caller's transaction.
+  function turnIntoSale(id) {
+    const quote = quoteStmt.get(id);
+    if (!quote) throw new Refusal(404, `quote ${id} not found`);
+    if (quote.status !== 'OUVERT') throw new Refusal(409, `cannot accept a quote in status ${quote.status}`);
+    const lines = quoteLinesStmt.all(id).map((l) => (
+      { partId: l.part_id, quantity: l.quantity, unitCents: l.unit_price_cents }));
+    const saleId = createDraft(quote.customer_id, lines);
+    if (Number(setAcceptedStmt.run(saleId, id).changes) !== 1) throw new Error(`quote ${id} was not updated`);
+    // Read before COMMIT: a 500 never follows a stored acceptance.
+    return readQuote(id);
+  }
+
+  // seg is one raw URL segment. Nothing is awaited: every request shares this connection.
+  function accept(send, seg) {
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, { error: `quote ${seg} not found` });
+    let quote;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      quote = turnIntoSale(Number(seg));
+      db.exec('COMMIT');
+    } catch (e) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      if (e instanceof Refusal) return send(e.status, { error: e.message });
+      console.error(`could not accept the quote, check the quotes, quote_lines, sales and sale_lines tables in the database: ${e.message}`);
+      return send(500, { error: 'could not accept the quote' });
+    }
+    send(200, quote);
+  }
+
+  // Claims only /quotes, /quotes/:id, /quotes/:id/accept and /quotes/:id/refuse; returns
+  // false for any other URL, and for a GET on /quotes with a query that has no status.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method === 'POST') {
@@ -183,6 +243,24 @@ function mount(db, { readJson, priceToday }) {
         } else {
           send(400, { error: `status must be one of ${STATUSES.join(', ')}` });
         }
+      }
+      return true;
+    }
+    const r = REFUSE.exec(req.url);
+    if (r) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        refuse(send, r[1]);
+      }
+      return true;
+    }
+    const a = ACCEPT.exec(req.url);
+    if (a) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        accept(send, a[1]);
       }
       return true;
     }
