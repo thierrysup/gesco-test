@@ -151,3 +151,91 @@ test('R16: a database failure answers 500 and is logged', async (t) => {
     assert.equal(log.mock.callCount(), 2);
   } finally { await stop(); }
 });
+
+// An open claim on a fresh order, through the API.
+async function createClaim(base, orderId) {
+  const res = await post(`${base}/claims`, { purchaseOrderId: orderId, reason: 'Carton abîmé' });
+  assert.equal(res.status, 201);
+  return res.json();
+}
+
+test('R17: an open claim is closed with its response, also after a restart', async () => {
+  const dbPath = tmpDb();
+  let server = await start(dbPath);
+  try {
+    const orderId = await createOrder(server.base);
+    const claim = await createClaim(server.base, orderId);
+    const other = await createClaim(server.base, orderId);
+    const closed = { ...claim, status: 'CLÔTURÉE', response: 'Avoir émis' };
+    const res = await post(`${server.base}/claims/${claim.id}/close`, { response: '  Avoir émis  ' });
+    await assertAnswer(res, 200, closed);
+    await assertAnswer(await fetch(`${server.base}/claims/${claim.id}`), 200, closed);
+    await assertAnswer(await fetch(`${server.base}/claims/${other.id}`), 200, other);
+    await server.stop();
+    server = await start(dbPath);
+    await assertAnswer(await fetch(`${server.base}/claims/${claim.id}`), 200, closed);
+  } finally { await server.stop(); }
+});
+
+test('R17: closing a closed claim answers 409 and keeps the first response', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const claim = await createClaim(base, await createOrder(base));
+    assert.equal((await post(`${base}/claims/${claim.id}/close`, { response: 'Avoir émis' })).status, 200);
+    const again = await post(`${base}/claims/${claim.id}/close`, { response: 'Refusé' });
+    await assertAnswer(again, 409, { error: 'cannot close a claim in status CLÔTURÉE' });
+    await assertAnswer(await fetch(`${base}/claims/${claim.id}`), 200,
+      { ...claim, status: 'CLÔTURÉE', response: 'Avoir émis' });
+  } finally { await stop(); }
+});
+
+test('R17: a closing without a response answers 400 and leaves the claim open', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const claim = await createClaim(base, await createOrder(base));
+    const url = `${base}/claims/${claim.id}/close`;
+    const error = 'response is required (non-empty text)';
+    for (const body of [{}, { response: '' }, { response: '   ' }, { response: null }, { response: 12 }, [], null, 'x']) {
+      await assertAnswer(await post(url, body), 400, { error });
+    }
+    await assertAnswer(await post(url, '{', true), 400, { error: 'body is not valid JSON' });
+    await assertAnswer(await fetch(`${base}/claims/${claim.id}`), 200, claim);
+  } finally { await stop(); }
+});
+
+test('R17: closing an unknown claim answers 404 and closes nothing', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const claim = await createClaim(base, await createOrder(base));
+    assert.equal(claim.id, 1);
+    for (const seg of ['999', 'abc', '0', '01']) {
+      await assertAnswer(await post(`${base}/claims/${seg}/close`, { response: 'x' }), 404,
+        { error: `claim ${seg} not found` });
+    }
+    await assertAnswer(await fetch(`${base}/claims/1`), 200, claim);
+  } finally { await stop(); }
+});
+
+test('R17: another method on the closing route answers 405', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const res = await fetch(`${base}/claims/1/close`);
+    assert.equal(res.headers.get('allow'), 'POST');
+    await assertAnswer(res, 405, { error: 'method not allowed, use POST' });
+  } finally { await stop(); }
+});
+
+test('R17: a database failure while closing answers 500, is logged and leaves the claim open', async (t) => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    const claim = await createClaim(base, await createOrder(base));
+    withDb(dbPath, (db) => db.exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON claims
+      BEGIN SELECT RAISE(ABORT, 'refused'); END`));
+    const res = await post(`${base}/claims/${claim.id}/close`, { response: 'x' });
+    await assertAnswer(res, 500, { error: 'could not close the claim' });
+    assert.equal(log.mock.callCount(), 1);
+    await assertAnswer(await fetch(`${base}/claims/${claim.id}`), 200, claim);
+  } finally { await stop(); }
+});
