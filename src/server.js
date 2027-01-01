@@ -332,6 +332,8 @@ function createServer({ dbPath }) {
   // inventories before stock: stock.js is to read its tables.
   const inventories = require('./inventories.js').mount(db, { readJson });
   const stock = require('./stock.js').mount(db, lookup);
+  // After customers.js and stock.js, whose tables and quantities it reads.
+  const reservations = require('./reservations.js').mount(db, { readJson, exactQuantity: stock.exactQuantity });
   const unsoldParts = require('./unsold-parts.js').mount(db, { exactQuantity: stock.exactQuantity });
   const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
   const reorder = require('./reorder.js').mount(db, { lookup, readJson, stock, purchaseOrders });
@@ -419,6 +421,7 @@ function createServer({ dbPath }) {
     if (quotes.handle(req, send)) return;
     if (returns.handle(req, send)) return;
     if (bestSellers.handle(req, send)) return;
+    if (reservations.handle(req, send)) return;
     if (claims.handle(req, send)) return;
     if (inventories.handle(req, send)) return;
     if (partList.handle(req, send)) return;
