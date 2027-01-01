@@ -1,20 +1,25 @@
 'use strict';
-// Inventories: open one, read it back, and record or correct the counted quantity of a part while
-// it is open. Only one is open at a time: the partial unique index holds it in the database, so it
-// also holds across restarts. Counting neither reads nor writes the stock.
+// Inventories: open one, read it back, record or correct the counted quantity of a part while it
+// is open, show the differences between the counts and the stock, and close it. Only one is open at
+// a time: the partial unique index holds it in the database, so it also holds across restarts.
+// Counting neither reads nor writes the stock; the differences only read it. Closing sets the stock
+// of each counted part to its counted quantity and freezes the differences.
 
 // Exact shapes only: any other /inventories/:id/... is left to other handlers.
 const COLLECTION = /^\/inventories(\?.*)?$/;
 const ITEM = /^\/inventories\/([^/?#]+)$/;
 const COUNT = /^\/inventories\/([^/?#]+)\/counts\/([^/?#]+)$/;
+const DIFFERENCES = /^\/inventories\/([^/?#]+)\/differences$/;
+const CLOSE = /^\/inventories\/([^/?#]+)\/close$/;
 
 const OPEN = 'OUVERT';
+const CLOSED = 'CLÔTURÉ';
 
 function toInventoryJson(row) {
   return { id: Number(row.id), status: row.status, openedAt: row.opened_at, closedAt: row.closed_at };
 }
 
-function mount(db, { readJson }) {
+function mount(db, { readJson, exactQuantity, recordInventory }) {
   db.exec(`CREATE TABLE IF NOT EXISTS inventories(
     id INTEGER PRIMARY KEY,
     status TEXT NOT NULL CHECK(status IN ('OUVERT','CLÔTURÉ')),
@@ -37,6 +42,13 @@ function mount(db, { readJson }) {
   const insertLineStmt = db.prepare(
     'INSERT INTO inventory_lines(inventory_id, part_id, counted_quantity) VALUES (?, ?, ?)');
   const updateLineStmt = db.prepare('UPDATE inventory_lines SET counted_quantity = ? WHERE id = ?');
+  const countedStmt = db.prepare(`SELECT l.id, l.part_id, p.reference, l.counted_quantity, l.stock_at_close
+    FROM inventory_lines l JOIN parts p ON p.id = l.part_id
+    WHERE l.inventory_id = ? ORDER BY p.reference`);
+  // A stock_at_close can be above 2^53, where reading a Number throws.
+  countedStmt.setReadBigInts(true);
+  const freezeStmt = db.prepare('UPDATE inventory_lines SET stock_at_close = ? WHERE id = ?');
+  const closeStmt = db.prepare('UPDATE inventories SET status = ?, closed_at = ? WHERE id = ?');
 
   // No body is expected and none is read.
   function open(send) {
@@ -120,8 +132,71 @@ function mount(db, { readJson }) {
     send(out.status, out.body);
   }
 
-  // Claims only /inventories, /inventories/:id and /inventories/:id/counts/:reference;
-  // returns false for any other URL.
+  // Checks and closes one inventory; returns { status, body }. Runs inside a transaction, which
+  // the caller commits on 200 only.
+  function storeClose(seg) {
+    const refuse = (status, error) => ({ status, body: { error } });
+    const inventory = /^[1-9][0-9]*$/.test(seg) ? selectStmt.get(Number(seg)) : undefined;
+    if (!inventory) return refuse(404, `inventory ${seg} not found`);
+    if (inventory.status !== OPEN) return refuse(409, `inventory ${seg} is not open`);
+    const id = Number(inventory.id);
+    for (const l of countedStmt.all(id)) {
+      // The stock of now, not of the count.
+      const stock = exactQuantity(l.part_id);
+      // A movement that large could not be read back.
+      if (!Number.isSafeInteger(Number(l.counted_quantity - stock))) {
+        return refuse(409, `inventory ${seg}: the difference for part ${l.reference} is too large to store`);
+      }
+      freezeStmt.run(stock, l.id);
+    }
+    const closedAt = new Date().toISOString();
+    closeStmt.run(CLOSED, closedAt, id);
+    recordInventory(id);
+    return { status: 200, body: toInventoryJson({ ...inventory, status: CLOSED, closed_at: closedAt }) };
+  }
+
+  // No body is expected and none is read. Nothing is awaited: all requests share one connection.
+  function close(send, seg) {
+    let out;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      out = storeClose(seg);
+      db.exec(out.status === 200 ? 'COMMIT' : 'ROLLBACK');
+    } catch (e) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      console.error(`could not close the inventory, check the inventories, inventory_lines and stock_movements tables in the database: ${e.message}`);
+      return send(500, { error: 'could not close the inventory' });
+    }
+    send(out.status, out.body);
+  }
+
+  // One row per counted part, against its current stock, or against the stock at closing once the
+  // inventory is closed. seg is one raw URL segment.
+  function differences(send, seg) {
+    const notFound = { error: `inventory ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let rows;
+    try {
+      const inventory = selectStmt.get(Number(seg));
+      if (!inventory) return send(404, notFound);
+      rows = countedStmt.all(Number(seg)).map((l) => {
+        const stock = inventory.status === CLOSED ? l.stock_at_close : exactQuantity(l.part_id);
+        return {
+          reference: l.reference,
+          stock: Number(stock),
+          counted: Number(l.counted_quantity),
+          difference: Number(l.counted_quantity - stock),
+        };
+      });
+    } catch (e) {
+      console.error(`could not read the differences, check the inventories, inventory_lines, parts and stock_movements tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the differences' });
+    }
+    send(200, rows);
+  }
+
+  // Claims only /inventories, /inventories/:id, /inventories/:id/counts/:reference,
+  // /inventories/:id/differences and /inventories/:id/close; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
@@ -137,6 +212,24 @@ function mount(db, { readJson }) {
         send(405, { error: 'method not allowed, use PUT' }, { Allow: 'PUT' });
       } else {
         count(req, send, c[1], c[2]);
+      }
+      return true;
+    }
+    const d = DIFFERENCES.exec(req.url);
+    if (d) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        differences(send, d[1]);
+      }
+      return true;
+    }
+    const x = CLOSE.exec(req.url);
+    if (x) {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
+      } else {
+        close(send, x[1]);
       }
       return true;
     }

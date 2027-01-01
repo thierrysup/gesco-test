@@ -2,15 +2,16 @@
 // Stock of a part: the movements that explain it, and GET /parts/:reference/stock.
 // The stock is never stored: it is always the sum of the movements.
 // Also creates stock_adjustments, which the movements reference (stock-adjustments.js).
-// The movements also reference sale_lines and sale_returns, created by sales.js.
+// The movements also reference sale_lines and sale_returns, created by sales.js, and
+// inventory_lines: inventories.js must be mounted first, or no movement can be inserted.
 
 const ROUTE = /^\/parts\/([^/?#]+)\/stock(\?.*)?$/;
 
-// Four shapes only: a receipt has its order and its line, an adjustment has its
+// Five shapes only: a receipt has its order and its line, an adjustment has its
 // adjustment, a sale (stock going out) has its sale line, a return has its sale line
 // and its return. A sale line has one sale and possibly several returns, so only
-// return_id is UNIQUE. The explicit IS NULL tests matter: SQLite accepts a CHECK that
-// gives NULL.
+// return_id is UNIQUE. An inventory movement has its inventory line, which gives at most
+// one. The explicit IS NULL tests matter: SQLite accepts a CHECK that gives NULL.
 // recorded_at is null when the date of the receipt was not kept.
 function createMovements(db, table) {
   db.exec(`CREATE TABLE ${table}(
@@ -24,22 +25,26 @@ function createMovements(db, table) {
     adjustment_id INTEGER UNIQUE REFERENCES stock_adjustments(id),
     sale_line_id INTEGER REFERENCES sale_lines(id),
     return_id INTEGER UNIQUE REFERENCES sale_returns(id),
+    inventory_line_id INTEGER UNIQUE REFERENCES inventory_lines(id),
     CHECK((type = 'RECEPTION' AND quantity > 0
         AND order_id IS NOT NULL AND line_id IS NOT NULL AND adjustment_id IS NULL
-        AND sale_line_id IS NULL AND return_id IS NULL)
+        AND sale_line_id IS NULL AND return_id IS NULL AND inventory_line_id IS NULL)
       OR (type = 'AJUSTEMENT' AND quantity <> 0
         AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NOT NULL
-        AND sale_line_id IS NULL AND return_id IS NULL)
+        AND sale_line_id IS NULL AND return_id IS NULL AND inventory_line_id IS NULL)
       OR (type = 'VENTE' AND quantity < 0
         AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
-        AND sale_line_id IS NOT NULL AND return_id IS NULL)
+        AND sale_line_id IS NOT NULL AND return_id IS NULL AND inventory_line_id IS NULL)
       OR (type = 'RETOUR' AND quantity > 0
         AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
-        AND sale_line_id IS NOT NULL AND return_id IS NOT NULL)))`);
+        AND sale_line_id IS NOT NULL AND return_id IS NOT NULL AND inventory_line_id IS NULL)
+      OR (type = 'INVENTAIRE' AND quantity <> 0
+        AND order_id IS NULL AND line_id IS NULL AND adjustment_id IS NULL
+        AND sale_line_id IS NULL AND return_id IS NULL AND inventory_line_id IS NOT NULL)))`);
 }
 
 // Creates the tables, and rebuilds once a stock_movements table made before the
-// sales, with or without the adjustments: SQLite cannot relax its constraints in place. All in one transaction:
+// inventories, with or without the sales and the adjustments: SQLite cannot relax its constraints in place. All in one transaction:
 // an error leaves the old table as it was, and is not caught by the caller, so the
 // server does not start.
 function prepareSchema(db) {
@@ -63,7 +68,7 @@ function prepareSchema(db) {
     const columns = db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name);
     if (columns.length === 0) {
       createMovements(db, 'stock_movements');
-    } else if (!columns.includes('sale_line_id')) {
+    } else if (!columns.includes('inventory_line_id')) {
       createMovements(db, 'rebuilt_movements');
       // The ids are copied: they are the order in which the movements were stored.
       // Every column of the old table exists in the new one.
@@ -130,9 +135,18 @@ function mount(db, lookup) {
     FROM sale_returns r JOIN sale_lines l ON l.id = r.sale_line_id WHERE r.id = ?`);
   const quantitiesStmt = db.prepare('SELECT quantity FROM stock_movements WHERE part_id = ?');
   const listStmt = db.prepare(`SELECT m.id, m.type, m.quantity, m.order_id, m.line_id, m.recorded_at,
-      m.adjustment_id, m.sale_line_id, l.sale_id
+      m.adjustment_id, m.sale_line_id, l.sale_id, i.inventory_id
     FROM stock_movements m LEFT JOIN sale_lines l ON l.id = m.sale_line_id
+      LEFT JOIN inventory_lines i ON i.id = m.inventory_line_id
     WHERE m.part_id = ? ORDER BY m.id`);
+  const closedStmt = db.prepare(`SELECT COUNT(l.id) - COUNT(l.stock_at_close) AS missing
+    FROM inventories i LEFT JOIN inventory_lines l ON l.inventory_id = i.id
+    WHERE i.id = ? AND i.status = 'CLÔTURÉ' GROUP BY i.id`);
+  // Brings each counted part to its counted quantity; an equal one gets no movement.
+  const inventoryStmt = db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, inventory_line_id)
+    SELECT l.part_id, 'INVENTAIRE', l.counted_quantity - l.stock_at_close, i.closed_at, l.id
+    FROM inventory_lines l JOIN inventories i ON i.id = l.inventory_id
+    WHERE i.id = ? AND l.counted_quantity <> l.stock_at_close ORDER BY l.id`);
 
   // Records one receipt; lines is [{ lineId, quantity }]. The caller owns the
   // transaction: this function is synchronous and lets errors through, so that
@@ -169,6 +183,18 @@ function mount(db, lookup) {
     }
   }
 
+  // Records the movements of a closed inventory, dated by its closing: set its status,
+  // closed_at and the stock_at_close of each line first, in the same transaction. It may
+  // store none. A second call fails on the UNIQUE inventory_line_id when there was a
+  // difference. Same contract as recordSale.
+  function recordInventory(inventoryId) {
+    const closed = closedStmt.get(inventoryId);
+    if (!closed || Number(closed.missing) !== 0) {
+      throw new Error(`inventory ${inventoryId}: no stock movement stored, close it and store the stock_at_close of its lines first`);
+    }
+    inventoryStmt.run(inventoryId);
+  }
+
   // The stock of a part, by numeric part id, as a BigInt.
   function exactQuantity(partId) {
     return exactSum(quantitiesStmt.all(partId));
@@ -190,6 +216,7 @@ function mount(db, lookup) {
       movement.saleId = Number(r.sale_id);
       movement.saleLineId = Number(r.sale_line_id);
     }
+    if (r.type === 'INVENTAIRE') movement.inventoryId = Number(r.inventory_id);
     return movement;
   }
 
@@ -212,7 +239,7 @@ function mount(db, lookup) {
     return true;
   }
 
-  return { handle, recordReceipt, exactQuantity, recordAdjustment, recordSale, recordReturn };
+  return { handle, recordReceipt, exactQuantity, recordAdjustment, recordSale, recordReturn, recordInventory };
 }
 
 module.exports = { mount };
