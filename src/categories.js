@@ -1,7 +1,8 @@
 'use strict';
 // Part categories: POST /categories records one, GET /categories lists them by name,
 // PUT and GET /parts/:reference/category set and read the category of a part,
-// GET /categories/:id/parts lists the parts of a category.
+// GET /categories/:id/parts lists the parts of a category,
+// GET /categories/summary counts the parts of each category.
 
 const ROUTE = /^\/categories(\?.*)?$/;
 const PART_ROUTE = /^\/parts\/([^/?#]+)\/category(\?.*)?$/;
@@ -34,6 +35,9 @@ function mount(db, { readJson, lookup }) {
   const listPartsStmt = db.prepare(`SELECT p.reference, p.designation
     FROM part_categories pc JOIN parts p ON p.id = pc.part_id
     WHERE pc.category_id = ? ORDER BY p.reference`);
+  // COUNT(pc.part_id), not COUNT(*): an empty category counts 0.
+  const summaryStmt = db.prepare(`SELECT c.id, c.name, COUNT(pc.part_id) AS parts
+    FROM categories c LEFT JOIN part_categories pc ON pc.category_id = c.id GROUP BY c.id`);
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -146,8 +150,22 @@ function mount(db, { readJson, lookup }) {
     send(200, parts);
   }
 
-  // Claims only /categories, /categories/:id/parts and /parts/:reference/category;
-  // returns false for any other URL.
+  function summary(send) {
+    let rows;
+    try {
+      rows = summaryStmt.all();
+    } catch (e) {
+      console.error(`could not read the category summary, check the categories and part_categories tables in the database: ${e.message}`);
+      return send(500, { error: 'could not read the category summary' });
+    }
+    // Sorted here, as in list: SQLite has no French collation.
+    const categories = rows
+      .map((r) => ({ id: Number(r.id), name: r.name, parts: Number(r.parts) }));
+    send(200, categories.sort((a, b) => a.name.localeCompare(b.name, 'fr') || a.id - b.id));
+  }
+
+  // Claims only /categories, /categories/summary (exact URL, no query string),
+  // /categories/:id/parts and /parts/:reference/category; returns false for any other URL.
   function handle(req, send) {
     const m = PART_ROUTE.exec(req.url);
     if (m) {
@@ -157,6 +175,11 @@ function mount(db, { readJson, lookup }) {
     const listed = PARTS_ROUTE.exec(req.url);
     if (listed) {
       if (req.method === 'GET') listParts(send, listed[1]);
+      else send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      return true;
+    }
+    if (req.url === '/categories/summary') {
+      if (req.method === 'GET') summary(send);
       else send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
       return true;
     }
