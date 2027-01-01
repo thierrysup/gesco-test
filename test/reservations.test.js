@@ -172,3 +172,71 @@ test('R8: a storage failure answers 500 and logs the cause', async (t) => {
     assert.match(log.mock.calls[0].arguments[0], /^could not store the reservation, check .*no such table/);
   });
 });
+
+const listed = (id, customerId, partReference, quantity) =>
+  ({ id, customerId, partReference, quantity, status: 'ACTIVE' });
+
+async function addCustomer(request, name, phone) {
+  const res = await request('POST', '/customers', { name, phone, city: 'Douala' });
+  assert.equal(res.status, 201);
+}
+
+test('R11: the list holds only the active reservations of the customer, by number', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    await addCustomer(request, 'Bello', '677000111');
+    await addPart(request, 'P2', 5);
+    assert.equal((await reserve(1)).status, 201);
+    assert.equal((await reserve(2, 'P1', 2)).status, 201);
+    assert.equal((await reserve(3, 'P2')).status, 201);
+    assert.equal((await reserve(4)).status, 201);
+    withDb(dbPath, (db) => db.exec("UPDATE reservations SET status = 'ANNULÉE' WHERE id = 4"));
+    const mine = await request('GET', '/customers/1/reservations');
+    assert.equal(mine.status, 200);
+    assert.deepEqual(mine.body, [listed(1, 1, 'P1', 1), listed(3, 1, 'P2', 3)]);
+    const other = await request('GET', '/customers/2/reservations?x=1');
+    assert.equal(other.status, 200);
+    assert.deepEqual(other.body, [listed(2, 2, 'P1', 2)]);
+  });
+});
+
+test('R11: a customer without an active reservation gets an empty list', async () => {
+  await withStock(async ({ request, reserve, dbPath }) => {
+    await addCustomer(request, 'Bello', '677000111');
+    assert.equal((await reserve(1)).status, 201);
+    withDb(dbPath, (db) => db.exec("UPDATE reservations SET status = 'ANNULÉE'"));
+    for (const url of ['/customers/1/reservations', '/customers/2/reservations']) {
+      const res = await request('GET', url);
+      assert.equal(res.status, 200, url);
+      assert.deepEqual(res.body, [], url);
+    }
+  });
+});
+
+test('R11: an unknown or malformed customer id answers 404', async () => {
+  await withStock(async ({ request }) => {
+    for (const id of ['99', 'abc', '0', '01']) {
+      const res = await request('GET', `/customers/${id}/reservations`);
+      assert.equal(res.status, 404, id);
+      assert.equal(res.body.error, `customer ${id} not found`);
+    }
+  });
+});
+
+test('R11: a method other than GET answers 405 with Allow', async () => {
+  await withStock(async ({ request }) => {
+    const res = await request('POST', '/customers/1/reservations', {});
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'GET');
+  });
+});
+
+test('R11: a storage failure answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withStock(async ({ request, dbPath }) => {
+    withDb(dbPath, (db) => db.exec('DROP TABLE reservations'));
+    const res = await request('GET', '/customers/1/reservations');
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not list the reservations');
+    assert.match(log.mock.calls[0].arguments[0], /^could not list the reservations, check .*no such table/);
+  });
+});
