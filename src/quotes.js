@@ -3,7 +3,9 @@
 // the price in force on the day of the quote. A quote never moves stock.
 
 // Only these routes: any other /quotes/:id/... belongs to other modules.
+// SUMMARY is tested before ITEM, so "summary" is never read as a quote number.
 const COLLECTION = /^\/quotes(?:\?.*)?$/;
+const SUMMARY = /^\/quotes\/summary(?:\?.*)?$/;
 const ITEM = /^\/quotes\/([^/?#]+)$/;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 const STATUSES = ['OUVERT', 'ACCEPTÉ', 'REFUSÉ'];
@@ -64,6 +66,7 @@ function mount(db, { readJson, priceToday }) {
   const quoteStmt = db.prepare('SELECT id, customer_id, status, sale_id FROM quotes WHERE id = ?');
   const linesStmt = db.prepare(`SELECT p.reference, l.quantity, l.unit_price_cents
     FROM quote_lines l JOIN parts p ON p.id = l.part_id WHERE l.quote_id = ? ORDER BY l.id`);
+  const statusCountStmt = db.prepare('SELECT status, COUNT(*) AS n FROM quotes GROUP BY status');
 
   // The one builder of the quote body; null for an unknown id. Sums in cents, returns euros.
   function readQuote(id) {
@@ -147,13 +150,36 @@ function mount(db, { readJson, priceToday }) {
     send(200, quote);
   }
 
-  // Claims only /quotes and /quotes/:id; returns false for any other URL.
+  // Counts per status, zeros included. acceptedShare ignores the open quotes: they have
+  // no answer yet. It is null when no quote is answered.
+  function summary(send) {
+    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    try {
+      for (const row of statusCountStmt.all()) byStatus[row.status] = Number(row.n);
+    } catch (e) {
+      console.error(`could not summarise the quotes, check the quotes table in the database: ${e.message}`);
+      return send(500, { error: 'could not summarise the quotes' });
+    }
+    const total = STATUSES.reduce((sum, s) => sum + byStatus[s], 0);
+    const answered = byStatus['ACCEPTÉ'] + byStatus['REFUSÉ'];
+    send(200, { total, byStatus, acceptedShare: answered === 0 ? null : byStatus['ACCEPTÉ'] / answered });
+  }
+
+  // Claims only /quotes, /quotes/summary and /quotes/:id; returns false for any other URL.
   function handle(req, send) {
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
       } else {
         create(req, send);
+      }
+      return true;
+    }
+    if (SUMMARY.test(req.url)) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        summary(send);
       }
       return true;
     }
