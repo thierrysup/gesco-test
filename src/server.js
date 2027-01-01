@@ -310,6 +310,7 @@ function createServer({ dbPath }) {
   // customers, then sales, before stock: sales references customers, and foreign keys
   // are enforced.
   const customers = require('./customers.js').mount(db, { readJson });
+  const vehicles = require('./vehicles.js').mount(db, { readJson });
   // stock is mounted later: the arrows read it only when a sale is validated.
   const sales = require('./sales.js').mount(db, {
     readJson,
@@ -405,6 +406,7 @@ function createServer({ dbPath }) {
     if (categories.handle(req, send)) return;
     if (locations.handle(req, send)) return;
     if (customers.handle(req, send)) return;
+    if (vehicles.handle(req, send)) return;
     if (sales.handle(req, send)) return;
     if (returns.handle(req, send)) return;
     if (bestSellers.handle(req, send)) return;
