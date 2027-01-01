@@ -328,7 +328,7 @@ function createServer({ dbPath }) {
   const purchaseOrders = require('./purchase-orders.js')
     .mount(db, (orderId, lines) => stock.recordReceipt(orderId, lines));
   // inventories before stock: stock.js is to read its tables.
-  const inventories = require('./inventories.js').mount(db);
+  const inventories = require('./inventories.js').mount(db, { readJson });
   const stock = require('./stock.js').mount(db, lookup);
   const unsoldParts = require('./unsold-parts.js').mount(db, { exactQuantity: stock.exactQuantity });
   const returns = require('./returns.js').mount(db, { readJson, recordReturn: stock.recordReturn });
