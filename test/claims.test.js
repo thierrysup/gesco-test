@@ -369,3 +369,85 @@ test('R19: a database failure on the summary answers 500 and is logged', async (
     assert.equal(log.mock.callCount(), 1);
   } finally { await stop(); }
 });
+
+// Supplier A has two purchase orders, B one and C none. The part is created once.
+async function createSupplierOrders(base) {
+  const part = await post(`${base}/parts`, { reference: 'FLT-001', designation: 'Filtre à huile', price: 4.5 });
+  assert.equal(part.status, 201);
+  const a = await createSupplier(base, 'Shenzhen Moto Parts');
+  const b = await createSupplier(base, 'Osaka Rider Supply');
+  const c = await createSupplier(base, 'Milano Ricambi');
+  const a1 = await orderFrom(base, a);
+  const b1 = await orderFrom(base, b);
+  const a2 = await orderFrom(base, a);
+  return { a, b, c, a1, a2, b1 };
+}
+
+test('R5: the claims of a supplier are only its own, by number, open and closed, as in the single read', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const { a, b, a1, a2, b1 } = await createSupplierOrders(base);
+    // The later order of A is claimed first, so that order number and claim number disagree.
+    const first = await claimOn(base, a2);
+    const other = await claimOn(base, b1);
+    const second = await claimOn(base, a1);
+    const otherClosed = await claimOn(base, b1);
+    const third = await claimOn(base, a2);
+    for (const id of [second, otherClosed]) {
+      assert.equal((await post(`${base}/claims/${id}/close`, { response: 'Avoir émis' })).status, 200);
+    }
+    const single = async (id) => (await fetch(`${base}/claims/${id}`)).json();
+    await assertAnswer(await fetch(`${base}/suppliers/${a}/claims`), 200,
+      [await single(first), await single(second), await single(third)]);
+    await assertAnswer(await fetch(`${base}/suppliers/${b}/claims`), 200,
+      [await single(other), await single(otherClosed)]);
+  } finally { await stop(); }
+});
+
+test('R5: a supplier with no claim gets an empty list, and a query string is accepted', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const { a, c, a1 } = await createSupplierOrders(base);
+    const id = await claimOn(base, a1);
+    await assertAnswer(await fetch(`${base}/suppliers/${c}/claims`), 200, []);
+    const claim = await (await fetch(`${base}/claims/${id}`)).json();
+    await assertAnswer(await fetch(`${base}/suppliers/${a}/claims?x=1`), 200, [claim]);
+  } finally { await stop(); }
+});
+
+test('R6: the claims of an unknown or non-numeric supplier answer 404 naming it', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    for (const seg of ['999', 'abc']) {
+      await assertAnswer(await fetch(`${base}/suppliers/${seg}/claims`), 404, { error: `supplier ${seg} not found` });
+    }
+  } finally { await stop(); }
+});
+
+test('R7: the claims of a supplier accept GET only, other unknown sub-paths stay not found', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    const id = await createSupplier(base, 'Shenzhen Moto Parts');
+    for (const url of [`${base}/suppliers/${id}/claims`, `${base}/suppliers/${id}/claims?x=1`]) {
+      const res = await post(url, {});
+      assert.equal(res.status, 405);
+      assert.equal(res.headers.get('allow'), 'GET');
+    }
+    await assertAnswer(await fetch(`${base}/suppliers/${id}/other`), 404, { error: 'not found' });
+    await assertAnswer(await fetch(`${base}/suppliers/${id}/claims/other`), 404, { error: 'not found' });
+  } finally { await stop(); }
+});
+
+test('R5: a database failure on the claims of a supplier answers 500 and is logged', async (t) => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    const id = await createSupplier(base, 'Shenzhen Moto Parts');
+    withDb(dbPath, (db) => db.exec('DROP TABLE claims'));
+    await assertAnswer(await fetch(`${base}/suppliers/${id}/claims`), 500,
+      { error: 'could not list the claims of the supplier' });
+    assert.equal(log.mock.callCount(), 1);
+    assert.match(log.mock.calls[0].arguments[0], /no such table: .*claims/);
+  } finally { await stop(); }
+});
