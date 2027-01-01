@@ -317,6 +317,8 @@ function createServer({ dbPath }) {
     exactQuantity: (partId) => stock.exactQuantity(partId),
     recordSale: (saleId) => stock.recordSale(saleId),
   });
+  // Mounted after sales.js: quotes.sale_id references sales.
+  const quotes = require('./quotes.js').mount(db, { readJson, priceToday: prices.priceToday });
   // Mounted after sales.js, which creates the tables it reads.
   const bestSellers = require('./best-sellers.js').mount(db);
   const locations = require('./locations.js').mount(db, { readJson, lookup });
@@ -406,6 +408,7 @@ function createServer({ dbPath }) {
     if (locations.handle(req, send)) return;
     if (customers.handle(req, send)) return;
     if (sales.handle(req, send)) return;
+    if (quotes.handle(req, send)) return;
     if (returns.handle(req, send)) return;
     if (bestSellers.handle(req, send)) return;
     if (partList.handle(req, send)) return;
