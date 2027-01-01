@@ -320,3 +320,170 @@ test('a storage failure on the differences answers 500 and logs the cause', asyn
   });
   assert.match(logged.mock.calls[0].arguments[0], /could not read the differences.*no such table/);
 });
+
+const movementRows = (dbPath) => withDb(dbPath, (db) => db.prepare(
+  'SELECT * FROM stock_movements ORDER BY id').all().map((r) => ({ ...r })));
+async function readStock(request, reference) {
+  const res = await request('GET', `/parts/${reference}/stock`);
+  assert.equal(res.status, 200);
+  return res.body;
+}
+async function closeByRoute(request, id) {
+  const res = await request('POST', `/inventories/${id}/close`);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return res.body;
+}
+
+test('R15: closing sets the stock of each counted part to the counted quantity', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'UP', 'DOWN', 'SAME', 'UNCOUNTED');
+    for (const reference of ['UP', 'DOWN', 'SAME', 'UNCOUNTED']) await adjustStock(request, reference, 5);
+    await assertCount(request, 1, 'UP', 8, 201);
+    await assertCount(request, 1, 'DOWN', 2, 201);
+    await assertCount(request, 1, 'SAME', 5, 201);
+    // Moved between count and close: the difference is the one of the closing.
+    await adjustStock(request, 'UP', 1);
+    const same = await readStock(request, 'SAME');
+    const uncounted = await readStock(request, 'UNCOUNTED');
+
+    const closed = await closeByRoute(request, 1);
+    const { openedAt, closedAt } = closed;
+    assert.equal(new Date(closedAt).toISOString(), closedAt);
+    assert.deepEqual(closed, { id: 1, status: 'CLÔTURÉ', openedAt, closedAt });
+    assert.deepEqual((await request('GET', '/inventories/1')).body, closed);
+
+    for (const [reference, counted, quantity] of [['UP', 8, 2], ['DOWN', 2, -3]]) {
+      const stock = await readStock(request, reference);
+      assert.equal(stock.quantity, counted, reference);
+      const movement = stock.movements.at(-1);
+      assert.deepEqual(movement, {
+        id: movement.id, type: 'INVENTAIRE', quantity, orderId: null, lineId: null, date: closedAt, inventoryId: 1,
+      });
+    }
+    assert.deepEqual(await readStock(request, 'SAME'), same);
+    assert.deepEqual(await readStock(request, 'UNCOUNTED'), uncounted);
+    assert.deepEqual(lines(dbPath).map((l) => l.stock_at_close), [6, 5, 5]);
+  });
+});
+
+test('R15: a closed inventory answers 409 to a second close and to a new count', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A', 'B');
+    await assertCount(request, 1, 'A', 5, 201);
+    await closeByRoute(request, 1);
+    const before = { lines: lines(dbPath), movements: movementRows(dbPath) };
+    const closed = (await request('GET', '/inventories/1')).body;
+
+    const again = await request('POST', '/inventories/1/close');
+    assert.equal(again.status, 409);
+    assert.deepEqual(again.body, { error: 'inventory 1 is not open' });
+    for (const reference of ['A', 'B']) {
+      await assertError(request, countUrl(1, reference), { quantity: 9 }, 409, 'inventory 1 is not open');
+    }
+    assert.deepEqual({ lines: lines(dbPath), movements: movementRows(dbPath) }, before);
+    assert.deepEqual((await request('GET', '/inventories/1')).body, closed);
+  });
+});
+
+test('R15: the differences of a closed inventory stay as they were at closing', async () => {
+  await withServer(tmpDb(), async (request) => {
+    await openWithParts(request, 'A');
+    await adjustStock(request, 'A', 4);
+    await assertCount(request, 1, 'A', 6, 201);
+    await closeByRoute(request, 1);
+    await adjustStock(request, 'A', 7);
+    assert.equal((await readStock(request, 'A')).quantity, 13);
+    await assertDifferences(request, 1, [row('A', 4, 6, 2)]);
+  });
+});
+
+test('R15: an inventory with no count closes without movement, then a new one can be opened', async () => {
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    await closeByRoute(request, 1);
+    assert.deepEqual(movementRows(dbPath), []);
+    assert.equal((await request('POST', '/inventories')).status, 201);
+    assert.equal((await closeByRoute(request, 2)).status, 'CLÔTURÉ');
+  });
+});
+
+test('R15: closing an unknown inventory answers 404, another method 405', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const id of ['99', '0', 'abc']) {
+      const res = await request('POST', `/inventories/${id}/close`);
+      assert.equal(res.status, 404);
+      assert.deepEqual(res.body, { error: `inventory ${id} not found` });
+    }
+    const res = await request('GET', '/inventories/1/close');
+    assert.equal(res.status, 405);
+    assert.equal(res.allow, 'POST');
+  });
+});
+
+test('R15: a failed write leaves the inventory open and the stock unchanged', async (t) => {
+  const dbPath = tmpDb();
+  const logged = t.mock.method(console, 'error', () => {});
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A');
+    await adjustStock(request, 'A', 4);
+    await assertCount(request, 1, 'A', 9, 201);
+    const opened = (await request('GET', '/inventories/1')).body;
+    const stock = await readStock(request, 'A');
+    withDb(dbPath, (db) => db.exec(`CREATE TRIGGER test_failure BEFORE INSERT ON stock_movements
+      BEGIN SELECT RAISE(ABORT, 'test failure'); END`));
+
+    const res = await request('POST', '/inventories/1/close');
+    assert.equal(res.status, 500);
+    assert.deepEqual(res.body, { error: 'could not close the inventory' });
+    assert.deepEqual((await request('GET', '/inventories/1')).body, opened);
+    assert.deepEqual(lines(dbPath), [line(1, 1, 9)]);
+    assert.deepEqual(await readStock(request, 'A'), stock);
+
+    withDb(dbPath, (db) => db.exec('DROP TRIGGER test_failure'));
+    await closeByRoute(request, 1);
+    assert.equal((await readStock(request, 'A')).quantity, 9);
+  });
+  assert.match(logged.mock.calls[0].arguments[0], /could not close the inventory.*test failure/);
+});
+
+// A stock above 2^53: approved adjustments and their movements, inserted by SQL.
+const addStock = (dbPath, partId, quantities) => withDb(dbPath, (db) => {
+  for (const quantity of quantities) {
+    const { lastInsertRowid } = db.prepare(`INSERT INTO stock_adjustments(part_id, quantity, reason, comment,
+      author, status, created_at, decided_by, decided_at)
+      VALUES (?, ?, 'AUTRE', 'test', 'alice', 'VALIDE', 'x', 'bob', 'x')`).run(partId, quantity);
+    db.prepare(`INSERT INTO stock_movements(part_id, type, quantity, recorded_at, adjustment_id)
+      VALUES (?, 'AJUSTEMENT', ?, 'x', ?)`).run(partId, quantity, lastInsertRowid);
+  }
+});
+
+test('R15: a difference too large to store answers 409 and writes nothing', async () => {
+  const dbPath = tmpDb();
+  const max = Number.MAX_SAFE_INTEGER;
+  await withServer(dbPath, async (request) => {
+    await openWithParts(request, 'A', 'B');
+    addStock(dbPath, 1, [3]);
+    addStock(dbPath, 2, [max, 2]);
+    await assertCount(request, 1, 'A', 1, 201);
+    await assertCount(request, 1, 'B', 0, 201);
+    const before = movementRows(dbPath);
+
+    const res = await request('POST', '/inventories/1/close');
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, { error: 'inventory 1: the difference for part B is too large to store' });
+    assert.equal((await request('GET', '/inventories/1')).body.status, 'OUVERT');
+    assert.deepEqual(lines(dbPath), [line(1, 1, 1), line(1, 2, 0)]);
+    assert.deepEqual(movementRows(dbPath), before);
+
+    // The same stock can be brought down to the largest count.
+    await assertCount(request, 1, 'B', max, 200);
+    await closeByRoute(request, 1);
+    assert.equal((await readStock(request, 'B')).quantity, max);
+    const differences = await request('GET', '/inventories/1/differences');
+    assert.equal(differences.status, 200);
+    assert.equal(differences.body[1].difference, -2);
+  });
+});
