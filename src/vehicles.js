@@ -1,10 +1,12 @@
 'use strict';
-// Vehicles: record one for a customer, read it back. A registration belongs to one vehicle only, however
-// it is written: registration_key, upper case without spaces or hyphens, carries the uniqueness.
+// Vehicles: record one for a customer, read it back, list those of a customer. A registration belongs to
+// one vehicle only, however it is written: registration_key, upper case without spaces or hyphens,
+// carries the uniqueness.
 
 // One segment only: /vehicles/:id/... stays free.
 const COLLECTION = /^\/vehicles(\?.*)?$/;
 const ITEM = /^\/vehicles\/([^/?#]+)$/;
+const OF_CUSTOMER = /^\/customers\/([^/?#]+)\/vehicles(?:\?.*)?$/;
 const SEPARATORS = /[\s\-]/g;
 
 const isId = (v) => Number.isSafeInteger(v) && v >= 1;
@@ -48,6 +50,8 @@ function mount(db, { readJson }) {
   const insertStmt = db.prepare(
     'INSERT INTO vehicles(customer_id, registration, registration_key, model_id) VALUES (?, ?, ?, ?)');
   const selectStmt = db.prepare('SELECT id, customer_id, registration, model_id FROM vehicles WHERE id = ?');
+  const byCustomerStmt = db.prepare(
+    'SELECT id, customer_id, registration, model_id FROM vehicles WHERE customer_id = ? ORDER BY registration_key');
 
   async function create(req, send) {
     const body = await readJson(req);
@@ -88,8 +92,33 @@ function mount(db, { readJson }) {
     send(200, toVehicleJson(row));
   }
 
-  // Claims only /vehicles and /vehicles/:id; returns false for any other URL.
+  // seg is one raw URL segment.
+  function listOfCustomer(send, seg) {
+    const notFound = { error: `customer ${seg} not found` };
+    if (!/^[1-9][0-9]*$/.test(seg)) return send(404, notFound);
+    let rows;
+    try {
+      if (!customerStmt.get(Number(seg))) return send(404, notFound);
+      rows = byCustomerStmt.all(Number(seg));
+    } catch (e) {
+      console.error('could not list the vehicles, check the vehicles and customers tables '
+        + `in the database: ${e.message}`);
+      return send(500, { error: 'could not list the vehicles' });
+    }
+    send(200, rows.map(toVehicleJson));
+  }
+
+  // Claims only /vehicles, /vehicles/:id and /customers/:id/vehicles; returns false for any other URL.
   function handle(req, send) {
+    const c = OF_CUSTOMER.exec(req.url);
+    if (c) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        listOfCustomer(send, c[1]);
+      }
+      return true;
+    }
     if (COLLECTION.test(req.url)) {
       if (req.method !== 'POST') {
         send(405, { error: 'method not allowed, use POST' }, { Allow: 'POST' });
