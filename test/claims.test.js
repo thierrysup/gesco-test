@@ -296,3 +296,76 @@ test('R17: a database failure while closing answers 500, is logged and leaves th
     await assertAnswer(await fetch(`${base}/claims/${claim.id}`), 200, claim);
   } finally { await stop(); }
 });
+
+// Fixtures through the API, for the summary: several suppliers and their orders.
+async function createSupplier(base, name) {
+  const res = await post(`${base}/suppliers`, {
+    name, country: 'CN', currency: 'CNY', contacts: [{ name: 'Li Wei' }], leadTimeDays: 30,
+  });
+  assert.equal(res.status, 201);
+  return (await res.json()).id;
+}
+async function orderFrom(base, supplierId) {
+  const res = await post(`${base}/purchase-orders`, {
+    supplierId, lines: [{ partReference: 'FLT-001', quantity: 10, price: 2.5 }],
+  });
+  assert.equal(res.status, 201);
+  return (await res.json()).id;
+}
+async function claimOn(base, purchaseOrderId) {
+  const res = await post(`${base}/claims`, { purchaseOrderId, reason: 'Manquant' });
+  assert.equal(res.status, 201);
+  return (await res.json()).id;
+}
+
+test('R19: the summary counts the claims of every supplier, open and closed, zeros included', async () => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  try {
+    const part = await post(`${base}/parts`, { reference: 'FLT-001', designation: 'Filtre à huile', price: 4.5 });
+    assert.equal(part.status, 201);
+    const claimed = await createSupplier(base, 'Shenzhen Moto Parts');
+    const unclaimed = await createSupplier(base, 'Osaka Rider Supply');
+    const unordered = await createSupplier(base, 'Milano Ricambi');
+    const first = await orderFrom(base, claimed);
+    const second = await orderFrom(base, claimed);
+    await orderFrom(base, unclaimed);
+    const closed = await claimOn(base, first);
+    await claimOn(base, first);
+    await claimOn(base, second);
+    withDb(dbPath, (db) => db.prepare("UPDATE claims SET status = 'CLÔTURÉE' WHERE id = ?").run(closed));
+    await assertAnswer(await fetch(`${base}/claims/summary`), 200, [
+      { supplierId: claimed, name: 'Shenzhen Moto Parts', claims: 3 },
+      { supplierId: unclaimed, name: 'Osaka Rider Supply', claims: 0 },
+      { supplierId: unordered, name: 'Milano Ricambi', claims: 0 },
+    ]);
+  } finally { await stop(); }
+});
+
+test('R19: the summary with no supplier is an empty list', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    await assertAnswer(await fetch(`${base}/claims/summary`), 200, []);
+  } finally { await stop(); }
+});
+
+test('R19: the summary route accepts GET only', async () => {
+  const { base, stop } = await start(tmpDb());
+  try {
+    assert.equal((await fetch(`${base}/claims/summary`)).status, 200);
+    const res = await post(`${base}/claims/summary`, {});
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'GET');
+  } finally { await stop(); }
+});
+
+test('R19: a database failure on the summary answers 500 and is logged', async (t) => {
+  const dbPath = tmpDb();
+  const { base, stop } = await start(dbPath);
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    withDb(dbPath, (db) => db.exec('DROP TABLE claims'));
+    await assertAnswer(await fetch(`${base}/claims/summary`), 500, { error: 'could not read the claims summary' });
+    assert.equal(log.mock.callCount(), 1);
+  } finally { await stop(); }
+});
