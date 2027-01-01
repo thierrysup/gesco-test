@@ -3,11 +3,13 @@
 // available quantity, which is the stock minus the active reservations, computed at
 // each reservation and never stored. A reservation moves no stock, and neither does
 // its cancellation.
+// Also shows the stock, reserved and available quantity of a part.
 
 // Only these routes: any other /reservations/:id/... belongs to other modules.
 const COLLECTION = /^\/reservations(?:\?.*)?$/;
 const CANCEL = /^\/reservations\/([^/?#]+)\/cancel$/;
 const CUSTOMER = /^\/customers\/([^/?#]+)\/reservations(?:\?.*)?$/;
+const AVAILABILITY = /^\/parts\/([^/?#]+)\/availability(\?.*)?$/;
 
 // A reservation row, joined to its part, as the API returns it.
 const toBody = (r) => ({
@@ -96,6 +98,28 @@ function mount(db, { readJson, exactQuantity }) {
     send(201, reservation);
   }
 
+  // Nothing is stored: both quantities are read at each request. Sales ignore
+  // reservations, so available can be negative and is shown as it is.
+  function availability(send, seg) {
+    let reference;
+    try {
+      reference = decodeURIComponent(seg).trim();
+    } catch {
+      return send(400, { error: 'reference is not valid URL encoding' });
+    }
+    try {
+      const part = partStmt.get(reference);
+      if (!part) return send(404, { error: `part ${reference} not found` });
+      const stock = exactQuantity(part.id);
+      let reserved = 0n;
+      for (const r of activeStmt.all(part.id)) reserved += BigInt(r.quantity);
+      send(200, { reference, stock: Number(stock), reserved: Number(reserved), available: Number(stock - reserved) });
+    } catch (e) {
+      console.error(`could not read the availability, check the parts, reservations and stock_movements tables in the database: ${e.message}`);
+      send(500, { error: 'could not read the availability' });
+    }
+  }
+
   // One conditional UPDATE: the WHERE clause holds the rule, so only an active one is cancelled.
   const cancelStmt = db.prepare("UPDATE reservations SET status = 'ANNULÉE' WHERE id = ? AND status = 'ACTIVE'");
   const reservationStmt = db.prepare(`SELECT r.id, r.customer_id, p.reference, r.quantity, r.status
@@ -134,9 +158,18 @@ function mount(db, { readJson, exactQuantity }) {
     send(200, list);
   }
 
-  // Claims only /reservations, /reservations/:id/cancel and /customers/:id/reservations;
-  // returns false for any other URL.
+  // Claims only /reservations, /reservations/:id/cancel, /customers/:id/reservations and
+  // /parts/:reference/availability; returns false for any other URL.
   function handle(req, send) {
+    const m = AVAILABILITY.exec(req.url);
+    if (m) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
+      } else {
+        availability(send, m[1]);
+      }
+      return true;
+    }
     const c = CANCEL.exec(req.url);
     if (c) {
       if (req.method !== 'POST') {
