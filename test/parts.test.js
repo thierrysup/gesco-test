@@ -1,5 +1,6 @@
 'use strict';
 const { test } = require('node:test');
+const http = require('node:http');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -235,5 +236,91 @@ test('PRIX-MAX R2: ordinary prices and the largest safe cents value are still ac
     // 9007199254740991 = Number.MAX_SAFE_INTEGER, so it must be accepted. Keep it literal.
     assert.equal((await post(url, { reference: 'MAX', designation: 'Piece', price: 90071992547409.91 })).status, 201);
     assert.equal(rows(dbPath, "SELECT * FROM parts WHERE reference='MAX'")[0].price_cents, Number.MAX_SAFE_INTEGER);
+  } finally { await stop(); }
+});
+
+// fetch removes dot segments before sending, so dot paths go out with node:http, unchanged.
+function sendRaw(base, p, method = 'GET', body) {
+  const { hostname, port } = new URL(base);
+  return new Promise((resolve, reject) => {
+    const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
+    const req = http.request({ hostname, port, path: p, method, headers, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', reject);
+      res.on('end', () => {
+        try {
+          resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.end(body === undefined ? undefined : JSON.stringify(body));
+  });
+}
+
+// Every way of writing the parts '.' and '..' in a path.
+const DOT_PATHS = [
+  ['.', ['/parts/%2E', '/parts/%2e', '/parts/.', '/parts/%2E?x=1']],
+  ['..', ['/parts/%2E%2E', '/parts/%2e%2e', '/parts/..', '/parts/.%2E', '/parts/%2E%2E?x=1']],
+];
+
+test('PREUVE-CONTROLES R1: parts "." and ".." are read with the price in force today', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    for (const [reference, paths] of DOT_PATHS) {
+      const created = await post(url, { reference, designation: `Piece ${reference}`, price: 10 });
+      assert.equal(created.status, 201);
+      const { id } = await created.json();
+      const encoded = reference.replaceAll('.', '%2E');
+      const change = { price: 12.5, effectiveDate: '2000-01-01', author: 'gérant' };
+      assert.equal((await sendRaw(url, `/parts/${encoded}/prices`, 'POST', change)).status, 201);
+      for (const p of paths) {
+        const res = await sendRaw(url, p);
+        assert.equal(res.status, 200, p);
+        assert.deepEqual(res.body, { id, reference, designation: `Piece ${reference}`, price: 12.5 }, p);
+      }
+    }
+  } finally { await stop(); }
+});
+
+test('PREUVE-CONTROLES R2: unknown parts "." and ".." give 404 naming the reference', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    for (const [reference, paths] of DOT_PATHS) {
+      for (const p of paths) {
+        const res = await sendRaw(url, p);
+        assert.equal(res.status, 404, p);
+        assert.deepEqual(res.body, { error: `reference ${reference} not found` }, p);
+      }
+    }
+  } finally { await stop(); }
+});
+
+test('PREUVE-CONTROLES: part "." has its sheet and refuses a non-GET with 405', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    assert.equal((await post(url, { reference: '.', designation: 'Point', price: 1 })).status, 201);
+    const sheet = await sendRaw(url, '/parts/%2E/sheet');
+    assert.equal(sheet.status, 200);
+    assert.equal(sheet.body.part.reference, '.');
+    const res = await sendRaw(url, '/parts/%2E', 'POST');
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.allow, 'GET');
+  } finally { await stop(); }
+});
+
+test('PREUVE-CONTROLES R6: other paths with dot segments answer as before', async () => {
+  const { url, stop } = await start(tmpDb());
+  try {
+    assert.equal((await post(url, { reference: 'A', designation: 'Filtre', price: 1 })).status, 201);
+    const res = await sendRaw(url, '/parts/x/%2E%2E/A');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.reference, 'A');
+    for (const p of ['/parts/%2E/', '/PARTS/%2E']) {
+      const other = await sendRaw(url, p);
+      assert.equal(other.status, 404, p);
+      assert.deepEqual(other.body, { error: 'not found' }, p);
+    }
   } finally { await stop(); }
 });
