@@ -1,5 +1,6 @@
 'use strict';
-// Customers: record one, read it back, list them by name, count them per city (GET /customers/summary).
+// Customers: record one, read it back, list them by name, find one by phone (GET /customers?phone=),
+// count them per city (GET /customers/summary).
 // A phone belongs to one customer only, however it is written: phone_key, the phone without its
 // separators, carries the uniqueness.
 
@@ -46,6 +47,7 @@ function mount(db, { readJson }) {
   const insertStmt = db.prepare('INSERT INTO customers(name, phone, phone_key, city) VALUES (?, ?, ?, ?)');
   const selectStmt = db.prepare('SELECT id, name, phone, city FROM customers WHERE id = ?');
   const listStmt = db.prepare('SELECT id, name, phone, city FROM customers');
+  const selectByPhoneStmt = db.prepare('SELECT id, name, phone, city FROM customers WHERE phone_key = ?');
   // By the city as recorded, not folded: Douala and douala are two rows.
   const countByCityStmt = db.prepare('SELECT city, COUNT(*) AS n FROM customers GROUP BY city ORDER BY city');
 
@@ -96,6 +98,20 @@ function mount(db, { readJson }) {
     send(200, customers);
   }
 
+  // A list of zero or one customer: phone_key is unique.
+  function findByPhone(send, phone) {
+    const phoneKey = phone.replace(SEPARATORS, '');
+    if (!phoneKey) return send(400, { error: 'phone must contain more than separators' });
+    let row;
+    try {
+      row = selectByPhoneStmt.get(phoneKey);
+    } catch (e) {
+      console.error(`could not find the customer, check the customers table in the database: ${e.message}`);
+      return send(500, { error: 'could not find the customer' });
+    }
+    send(200, row ? [toCustomerJson(row)] : []);
+  }
+
   function summary(send) {
     let cities;
     try {
@@ -118,13 +134,19 @@ function mount(db, { readJson }) {
       } else if (req.url === '/customers') {
         list(send, null);
       } else {
-        const city = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1)).get('city');
-        if (city === null) return false;
-        const wanted = fold(city.trim());
-        if (wanted === '') {
+        const query = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+        const city = query.get('city');
+        const phone = query.get('phone');
+        if (city !== null && phone !== null) {
+          send(400, { error: 'give city or phone, not both' });
+        } else if (phone !== null) {
+          findByPhone(send, phone);
+        } else if (city === null) {
+          return false;
+        } else if (fold(city.trim()) === '') {
           send(400, { error: 'city must be a non-empty city name' });
         } else {
-          list(send, wanted);
+          list(send, fold(city.trim()));
         }
       }
       return true;
