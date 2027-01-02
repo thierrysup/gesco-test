@@ -223,3 +223,76 @@ test('R2: a storage failure on the list answers 500 and logs the cause', async (
     assert.match(log.mock.calls[0].arguments[0], /^could not list the customers, check .*no such table/);
   });
 });
+
+const byPhone = (phone) => `/customers?phone=${encodeURIComponent(phone)}`;
+
+test('phone search: the customer is found however either side is written, as GET /customers/:id returns it', async () => {
+  await withServer(tmpDb(), async (request) => {
+    // [recorded, searched]: always written differently.
+    const cases = [
+      ['699 12 34 56', '699123456'],
+      ['677001122', ' 677.00-11 (22) '],
+      ['(655) 44.33-22', '655443322'],
+      ['[691]000111', '691 000 111'],
+      ['690222333', '[690] 222.333'],
+      ['+237 6 99 88 77 66', '+237699887766'],
+    ];
+    const ids = [];
+    for (const [phone] of cases) {
+      const res = await request('POST', '/customers', { ...AWA, phone });
+      assert.equal(res.status, 201, phone);
+      ids.push(res.body.id);
+    }
+    for (const [i, [, searched]] of cases.entries()) {
+      const read = await request('GET', `/customers/${ids[i]}`);
+      const res = await request('GET', byPhone(searched));
+      assert.equal(res.status, 200, searched);
+      assert.deepEqual(res.body, [read.body], searched);
+    }
+  });
+});
+
+test('phone search: no customer of that whole number answers an empty list', async () => {
+  await withServer(tmpDb(), async (request) => {
+    assert.equal((await request('POST', '/customers', AWA)).status, 201);
+    for (const phone of ['600000000', '699 12', '699 12 34 567', '+699123456']) {
+      const res = await request('GET', byPhone(phone));
+      assert.equal(res.status, 200, phone);
+      assert.deepEqual(res.body, [], phone);
+    }
+  });
+});
+
+test('phone search: an empty phone or only separators answers 400', async () => {
+  await withServer(tmpDb(), async (request) => {
+    for (const phone of ['', '   ', '--', ' (.) [] ']) {
+      const res = await request('GET', byPhone(phone));
+      assert.equal(res.status, 400, phone);
+      assert.equal(res.body.error, 'phone must contain more than separators', phone);
+    }
+  });
+});
+
+test('phone search: city and phone together answer 400, even empty', async () => {
+  await withServer(tmpDb(), async (request) => {
+    assert.equal((await request('POST', '/customers', AWA)).status, 201);
+    for (const query of ['city=Douala&phone=699123456', 'phone=699123456&city=Douala',
+      'city=&phone=699123456', 'city=Douala&phone=', 'phone=&city=']) {
+      const res = await request('GET', `/customers?${query}`);
+      assert.equal(res.status, 400, query);
+      assert.equal(res.body.error, 'give city or phone, not both', query);
+    }
+  });
+});
+
+test('phone search: a storage failure answers 500 and logs the cause', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const dbPath = tmpDb();
+  await withServer(dbPath, async (request) => {
+    withDb(dbPath, (db) => db.exec('DROP TABLE customers'));
+    const res = await request('GET', byPhone('699123456'));
+    assert.equal(res.status, 500);
+    assert.equal(res.body.error, 'could not find the customer');
+    assert.match(log.mock.calls[0].arguments[0], /^could not find the customer, check .*no such table/);
+  });
+});
