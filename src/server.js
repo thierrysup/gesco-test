@@ -203,23 +203,30 @@ function createServer({ dbPath }) {
   // GET /parts/:reference. Called only when the URL is not exactly '/parts',
   // so the POST /parts branch (and its 404/405) is never affected.
   function lookup(req, send) {
-    let pathname;
-    try {
-      // new URL throws on targets such as 'http://[': answer 404 instead of crashing.
-      pathname = new URL(req.url, 'http://x').pathname;
-    } catch {
-      return send(404, { error: 'not found' });
+    // The references '.' and '..' are read from the raw URL: new URL removes dot
+    // segments, even written %2E, so they would never reach the lookup.
+    const dots = /^\/parts\/((?:\.|%2[eE]){1,2})$/.exec(req.url.split('?', 1)[0]);
+    let segment = dots && dots[1];
+    if (!segment) {
+      let pathname;
+      try {
+        // new URL throws on targets such as 'http://[': answer 404 instead of crashing.
+        pathname = new URL(req.url, 'http://x').pathname;
+      } catch {
+        return send(404, { error: 'not found' });
+      }
+      // Exactly one non-empty segment: '/parts/' and '/parts/a/b' stay 404.
+      const m = /^\/parts\/([^/]+)$/.exec(pathname);
+      if (!m) return send(404, { error: 'not found' });
+      segment = m[1];
     }
-    // Exactly one non-empty segment: '/parts/' and '/parts/a/b' stay 404.
-    const m = /^\/parts\/([^/]+)$/.exec(pathname);
-    if (!m) return send(404, { error: 'not found' });
     if (req.method !== 'GET') {
       return send(405, { error: 'method not allowed, use GET' }, { Allow: 'GET' });
     }
     let reference;
     try {
       // Stored references are trimmed, so the lookup is trimmed too.
-      reference = decodeURIComponent(m[1]).trim();
+      reference = decodeURIComponent(segment).trim();
     } catch {
       return send(400, { error: 'reference is not valid URL encoding' });
     }
